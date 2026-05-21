@@ -28,6 +28,9 @@ const BlobBackground = () => (
   </div>
 );
 
+// ─── Mettre à false pour afficher la page "réservations clôturées" ───────────
+const RESERVATIONS_OUVERTES = false;
+
 const TARIFS_DURS = [
   { categorie: 'A', nom: 'Catégorie A', prix_cents: 36000, acompte_cents: 10000 },
   { categorie: 'B', nom: 'Catégorie B', prix_cents: 38000, acompte_cents: 10000 },
@@ -269,6 +272,92 @@ export default function Reservation() {
           else throw new Error("Erreur serveur Stripe");
       } catch (err) { showNotification("Erreur de connexion : " + err.message, "error"); setPaying(false); }
   };
+
+  // ── Page de clôture des réservations ──────────────────────────────────────
+  if (!RESERVATIONS_OUVERTES) {
+    return (
+      <div className={`min-h-screen font-sans transition-colors duration-500 ${darkMode ? 'dark bg-slate-900 text-white' : 'bg-slate-50 text-slate-800'}`}>
+        <style>{customStyles}</style>
+        <BlobBackground />
+
+        {/* Navbar */}
+        <nav className={`fixed top-0 inset-x-0 z-50 transition-all duration-300 px-6 py-4 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 shadow-sm`}>
+          <div className="max-w-6xl mx-auto flex justify-between items-center">
+            <div className="text-2xl font-black tracking-tighter flex items-center gap-2 cursor-pointer" onClick={() => navigate('/')}>
+              <div className="w-8 h-8 bg-gradient-to-tr from-green-500 to-emerald-600 rounded-lg flex items-center justify-center text-white text-xs">G</div>
+              <span>GRAMMONT</span>
+            </div>
+            <button onClick={toggleDarkMode} className="p-2 rounded-full text-slate-500 hover:text-slate-800 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors">
+              {darkMode ? <FiSun className="text-lg" /> : <FiMoon className="text-lg" />}
+            </button>
+          </div>
+        </nav>
+
+        {/* Message principal */}
+        <div className="min-h-screen flex items-center justify-center px-6 pt-20">
+          <div className="max-w-lg w-full text-center">
+
+            {/* Icône */}
+            <div className="w-24 h-24 mx-auto mb-8 rounded-full bg-gradient-to-br from-orange-400 to-red-500 flex items-center justify-center shadow-2xl shadow-orange-500/30">
+              <FiClock className="text-white text-4xl" />
+            </div>
+
+            {/* Titre */}
+            <h1 className="text-3xl md:text-4xl font-extrabold text-slate-900 dark:text-white mb-4 leading-tight">
+              Réservations en ligne
+              <span className="block text-orange-500 mt-1">clôturées</span>
+            </h1>
+
+            <p className="text-slate-500 dark:text-slate-400 text-lg mb-10 leading-relaxed">
+              Les réservations en ligne sont terminées pour cette année.<br />
+              Vous pouvez toujours réserver votre place <strong className="text-slate-700 dark:text-slate-200">sur place</strong> ou par <strong className="text-slate-700 dark:text-slate-200">téléphone</strong>.
+            </p>
+
+            {/* Cartes contact */}
+            <div className="space-y-4 mb-10">
+              <a
+                href="https://maps.google.com/?q=2902+Av.+Albert+Einstein,+Montpellier"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-4 p-5 bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-lg hover:shadow-xl hover:-translate-y-0.5 transition-all group text-left"
+              >
+                <div className="w-12 h-12 rounded-xl bg-emerald-100 dark:bg-emerald-500/20 text-emerald-600 flex items-center justify-center flex-shrink-0 group-hover:bg-emerald-500 group-hover:text-white transition-colors">
+                  <FiMapPin className="text-xl" />
+                </div>
+                <div>
+                  <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-0.5">Adresse</p>
+                  <p className="font-bold text-slate-800 dark:text-white">2902 Av. Albert Einstein</p>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">Montpellier</p>
+                </div>
+              </a>
+
+              <a
+                href="tel:0645787933"
+                className="flex items-center gap-4 p-5 bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-lg hover:shadow-xl hover:-translate-y-0.5 transition-all group text-left"
+              >
+                <div className="w-12 h-12 rounded-xl bg-blue-100 dark:bg-blue-500/20 text-blue-600 flex items-center justify-center flex-shrink-0 group-hover:bg-blue-500 group-hover:text-white transition-colors">
+                  <FiPhone className="text-xl" />
+                </div>
+                <div>
+                  <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-0.5">Téléphone</p>
+                  <p className="font-bold text-slate-800 dark:text-white text-xl tracking-wide">06 45 78 79 33</p>
+                  <p className="text-sm text-slate-500 dark:text-slate-400">Appuyez pour appeler</p>
+                </div>
+              </a>
+            </div>
+
+            <button
+              onClick={() => navigate('/')}
+              className="inline-flex items-center gap-2 px-8 py-3.5 bg-gradient-to-r from-emerald-500 to-teal-600 text-white font-bold rounded-2xl shadow-lg shadow-emerald-500/30 hover:shadow-xl hover:-translate-y-0.5 transition-all"
+            >
+              <FiArrowLeft /> Retour à l'accueil
+            </button>
+
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`min-h-screen font-sans transition-colors duration-500 pb-32 md:pb-20 ${darkMode ? 'dark bg-slate-900 text-white' : 'bg-slate-50 text-slate-800'}`}>
