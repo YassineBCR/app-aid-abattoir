@@ -8,6 +8,9 @@ const CORS = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 };
 
+const repondre = (contenu: unknown, status = 200) =>
+  new Response(JSON.stringify(contenu), { status, headers: { ...CORS, 'Content-Type': 'application/json' } });
+
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: CORS });
@@ -26,22 +29,28 @@ serve(async (req) => {
     webpush.setVapidDetails(VAPID_SUBJECT, VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY);
 
     const { user_id, user_ids, title, body, url, tag } = await req.json();
+    if (typeof title !== 'string' || !title.trim()) return repondre({ error: 'Titre manquant.' }, 400);
 
     const supabaseAdmin = createClient(
       Deno.env.get('SUPABASE_URL')              ?? '',
       Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
     );
 
+    // ── Seule l'équipe peut envoyer des notifications ────────────────────────
+    const jeton = (req.headers.get('Authorization') ?? '').replace(/^Bearer /, '');
+    const { data: { user } } = await supabaseAdmin.auth.getUser(jeton);
+    if (!user) return repondre({ error: 'Connexion requise.' }, 401);
+    const { data: profil } = await supabaseAdmin.from('profiles').select('role').eq('id', user.id).maybeSingle();
+    if (!['vendeur', 'admin_site', 'admin_global'].includes(profil?.role)) return repondre({ error: 'Accès refusé.' }, 403);
+
     // ── Construire la liste des user_ids à notifier ──────────────────────────
     let targetIds: string[] = [];
     if (Array.isArray(user_ids) && user_ids.length > 0) {
-      targetIds = user_ids;
+      targetIds = user_ids.slice(0, 100).map(String);
     } else if (user_id) {
       targetIds = [user_id];
     } else {
-      return new Response(JSON.stringify({ error: 'user_id or user_ids required' }), {
-        status: 400, headers: { ...CORS, 'Content-Type': 'application/json' },
-      });
+      return repondre({ error: 'Destinataire manquant.' }, 400);
     }
 
     // ── Récupérer les abonnements push ───────────────────────────────────────
@@ -52,13 +61,17 @@ serve(async (req) => {
 
     if (error) throw error;
     if (!subs || subs.length === 0) {
-      return new Response(JSON.stringify({ sent: 0 }), {
-        headers: { ...CORS, 'Content-Type': 'application/json' },
-      });
+      return repondre({ sent: 0 });
     }
 
     // ── Envoyer les notifications ────────────────────────────────────────────
-    const payload = JSON.stringify({ title, body, url: url ?? '/', tag });
+    const payload = JSON.stringify({
+      title: title.slice(0, 100),
+      body: String(body ?? '').slice(0, 300),
+      // Uniquement une page de l'application, jamais un site extérieur
+      url: /^\/(?!\/)/.test(url ?? '') ? url : '/',
+      tag,
+    });
     const results = await Promise.allSettled(
       subs.map(record =>
         webpush.sendNotification(record.subscription, payload).catch(async (err) => {
@@ -77,15 +90,10 @@ serve(async (req) => {
     const sent   = results.filter(r => r.status === 'fulfilled').length;
     const failed = results.filter(r => r.status === 'rejected').length;
 
-    return new Response(JSON.stringify({ sent, failed }), {
-      headers: { ...CORS, 'Content-Type': 'application/json' },
-    });
+    return repondre({ sent, failed });
 
   } catch (err) {
     console.error('send-push error:', err);
-    return new Response(JSON.stringify({ error: err.message }), {
-      status: 400,
-      headers: { ...CORS, 'Content-Type': 'application/json' },
-    });
+    return repondre({ error: "L'envoi a échoué." }, 500);
   }
 });

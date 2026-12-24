@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
-import { supabase } from "../lib/supabase";
+import { rpc, supabase, toutCharger } from "../lib/supabase";
+import { dateDuJour, enCentimes, montant as fmt, telechargerCsv } from "../lib/outils";
 import { useNotification } from "../contexts/NotificationContext";
 import {
   FiLock, FiRefreshCw, FiAlertTriangle, FiCheckCircle,
@@ -9,8 +10,6 @@ import {
 } from "react-icons/fi";
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-const fmt = (cents) => (Number(cents || 0) / 100).toFixed(2);
-
 const fmtDateHeure = (dateStr) => {
   if (!dateStr) return "—";
   return new Date(dateStr).toLocaleString("fr-FR", {
@@ -60,7 +59,6 @@ export default function AdminComptage() {
   const [loading, setLoading] = useState(true);
   const [filterStatut, setFilterStatut] = useState("");
   const [filterDate, setFilterDate] = useState("");
-  const [userEmail, setUserEmail] = useState("");
 
   // Détail session
   const [detailSession, setDetailSession] = useState(null);
@@ -81,74 +79,39 @@ export default function AdminComptage() {
 
   // ── Chargement initial ─────────────────────────────────────────────────────
   const fetchAll = useCallback(async () => {
-    setLoading(true);
     try {
-      const [{ data: s }, { data: c }] = await Promise.all([
-        supabase.from("caisses_vendeurs").select("*").order("created_at", { ascending: false }),
-        supabase.from("comptages_caisse").select("*").order("created_at", { ascending: false }),
-      ]);
-      setSessions(s || []);
-      setComptages(c || []);
+      const [listeSessions, listeComptages] = await Promise.all(["caisses_vendeurs", "comptages_caisse"].map((table) =>
+        toutCharger(() => supabase.from(table).select("*").order("created_at", { ascending: false }).order("id"))));
+      setSessions(listeSessions);
+      setComptages(listeComptages);
     } catch {
-      showNotification("Erreur chargement des caisses.", "error");
+      showNotification("Les caisses n'ont pas pu être chargées.", "error");
     } finally {
       setLoading(false);
     }
   }, [showNotification]);
 
-  useEffect(() => {
-    fetchAll();
-    supabase.auth.getUser().then(({ data: { user } }) => setUserEmail(user?.email || ""));
-  }, [fetchAll]);
+   
+  useEffect(() => { fetchAll(); }, [fetchAll]);
 
-  // ── Calcul théorique depuis comptabilite ───────────────────────────────────
-  const computeTheorique = async (session) => {
-    const { data, error } = await supabase
-      .from("comptabilite")
-      .select("montant_cents, moyen_paiement, type_mouvement")
-      .eq("caisse_id", session.id);
-
-    if (error) throw error;
-    const txs = data || [];
-
-    let especes = session.fond_caisse_initial_cents || 0;
-    let cb = 0;
-    let stripe = 0;
-
-    txs.forEach((tx) => {
-      const m = Number(tx.montant_cents) || 0;
-      if (tx.moyen_paiement === "especes") especes += m;
-      else if (tx.moyen_paiement === "cb") cb += m;
-      else if (tx.moyen_paiement === "stripe_web" || tx.moyen_paiement === "stripe_guichet") stripe += m;
-    });
-
-    return { especes, cb, stripe, nbTx: txs.filter(t => t.type_mouvement === 'encaissement').length };
+  const theoriqueDe = async (id) => {
+    const [t] = await rpc("theorique_caisse", { p_caisse_id: id });
+    return { ...t, nbTx: t.nb_encaissements };
   };
+  const transactionsDe = (ids) => toutCharger(() => supabase.from("comptabilite").select("*").in("caisse_id", ids).order("created_at").order("id"));
 
   // ── Ouvrir modal de comptage ───────────────────────────────────────────────
-  const handleOuvrirComptage = async (session, allSessions = null) => {
+  const handleOuvrirComptage = async (session) => {
     try {
-      const sessionsToQuery = allSessions || [session];
-      const ids = sessionsToQuery.map(s => s.id);
-      const [theoriques, { data: txData }] = await Promise.all([
-        Promise.all(sessionsToQuery.map(s => computeTheorique(s))),
-        supabase
-          .from("comptabilite")
-          .select("*")
-          .in("caisse_id", ids)
-          .order("created_at", { ascending: true }),
-      ]);
-      const combined = theoriques.reduce(
-        (acc, t) => ({ especes: acc.especes + t.especes, cb: acc.cb + t.cb, stripe: acc.stripe + t.stripe, nbTx: (acc.nbTx || 0) + (t.nbTx || 0) }),
-        { especes: 0, cb: 0, stripe: 0, nbTx: 0 }
-      );
-      setComptageModal({ session, theorique: combined });
-      setComptageTransactions(txData || []);
+      const [theorique, transactions] = await Promise.all([theoriqueDe(session.id), transactionsDe([session.id])]);
+      setComptageModal({ session, theorique });
+      setComptageTransactions(transactions);
       setReelEspeces("");
       setReelCb("");
       setCommentaire("");
+      setShowCaissesActives(false);
     } catch {
-      showNotification("Erreur calcul du théorique.", "error");
+      showNotification("Les montants attendus n'ont pas pu être calculés.", "error");
     }
   };
 
@@ -158,23 +121,13 @@ export default function AdminComptage() {
     const email = sessions[0]?.vendeur_email || '?';
     if (!window.confirm(`Clôturer de force ${nb > 1 ? `les ${nb} caisses` : 'la caisse'} de ${email} sans comptage ?\n\nCette action est irréversible.`)) return;
     try {
-      const ids = sessions.map(s => s.id);
-      const { data: nbCloturees, error } = await supabase.rpc('cloturer_caisses_urgence', { p_caisse_ids: ids });
-      if (error) throw error;
-      showNotification(`${nbCloturees > 0 ? nbCloturees : nb} caisse(s) clôturée(s) de force.`, "success");
-      setSessions(prev => prev.map(s => ids.includes(s.id) ? { ...s, statut: 'cloturee' } : s));
-      setCaissesActivesData(prev => {
-        const updated = prev.map(d => ({
-          ...d,
-          sessions: d.sessions.filter(s => !ids.includes(s.id)),
-          nbCaisses: d.sessions.filter(s => !ids.includes(s.id)).length,
-          sessionTheoriques: (d.sessionTheoriques || []).filter(st => !ids.includes(st.session.id)),
-        })).filter(d => d.sessions.length > 0);
-        return updated;
-      });
+      const nombre = await rpc("cloturer_caisses_urgence", { p_caisse_ids: sessions.map((s) => s.id) });
+      showNotification(`${nombre} caisse(s) clôturée(s) sans comptage.`, "success");
+      setShowCaissesActives(false);
     } catch (err) {
-      showNotification("Erreur clôture forcée : " + err.message, "error");
+      showNotification(err.message, "error");
     }
+    fetchAll();
   };
 
   // ── Ouvrir modal caisses actives ──────────────────────────────────────────
@@ -193,64 +146,37 @@ export default function AdminComptage() {
       byVendeur[email].push(s);
     }
 
-    const results = await Promise.all(
-      Object.entries(byVendeur).map(async ([, vendeurSessions]) => {
-        const theoriques = await Promise.all(vendeurSessions.map(s => computeTheorique(s)));
-        const combined = theoriques.reduce(
-          (acc, t) => ({ especes: acc.especes + t.especes, cb: acc.cb + t.cb, stripe: acc.stripe + t.stripe, nbTx: acc.nbTx + t.nbTx }),
-          { especes: 0, cb: 0, stripe: 0, nbTx: 0 }
-        );
-        const sorted = [...vendeurSessions].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-        const sessionTheoriques = sorted.map((s, i) => ({ session: s, theorique: theoriques[vendeurSessions.indexOf(s)] }));
-        return { session: sorted[0], sessions: vendeurSessions, theorique: combined, nbCaisses: vendeurSessions.length, sessionTheoriques };
-      })
-    );
-
-    setCaissesActivesData(results);
-    setShowCaissesActives(true);
+    try {
+      setCaissesActivesData(await Promise.all(Object.values(byVendeur).map(async (caisses) => {
+        const sessionTheoriques = await Promise.all(caisses.map(async (session) => ({ session, theorique: await theoriqueDe(session.id) })));
+        const theorique = { especes: 0, cb: 0, stripe: 0 };
+        for (const { theorique: t } of sessionTheoriques) for (const moyen in theorique) theorique[moyen] += t[moyen];
+        return { session: caisses[0], sessions: caisses, theorique, nbCaisses: caisses.length, sessionTheoriques };
+      })));
+      setShowCaissesActives(true);
+    } catch {
+      showNotification("Les caisses actives n'ont pas pu être chargées.", "error");
+    }
   };
 
   // ── Enregistrer un comptage ────────────────────────────────────────────────
+  const lireSaisie = (texte) => (texte.trim() === "" ? null : enCentimes(texte));
+
   const handleSaveComptage = async () => {
-    if (!comptageModal) return;
-    const { session, theorique } = comptageModal;
-
-    if (reelEspeces === "" && reelCb === "") {
-      return showNotification("Saisissez au moins un montant réel.", "info");
-    }
-
-    const reelEsp    = reelEspeces !== "" ? Math.round(parseFloat(reelEspeces) * 100) : null;
-    const reelCbVal  = reelCb     !== "" ? Math.round(parseFloat(reelCb)      * 100) : null;
-    const ecartEsp   = reelEsp   != null ? reelEsp   - theorique.especes : null;
-    const ecartCbVal = reelCbVal != null ? reelCbVal - theorique.cb      : null;
-    const hasEcart   = (ecartEsp != null && ecartEsp !== 0) || (ecartCbVal != null && ecartCbVal !== 0);
-
+    if (!reelEspeces.trim() && !reelCb.trim()) return showNotification("Saisissez au moins un montant compté.", "info");
+    const especes = lireSaisie(reelEspeces);
+    const cb = lireSaisie(reelCb);
+    if ((reelEspeces.trim() && especes === null) || (reelCb.trim() && cb === null)) return showNotification("Un montant est invalide.", "error");
     setSavingComptage(true);
     try {
-      const { error } = await supabase.from("comptages_caisse").insert({
-        caisse_id:               session.id,
-        vendeur_email:           session.vendeur_email,
-        declencheur_email:       userEmail,
-        theorique_especes_cents: theorique.especes,
-        theorique_cb_cents:      theorique.cb,
-        theorique_stripe_cents:  theorique.stripe,
-        reel_especes_cents:      reelEsp,
-        reel_cb_cents:           reelCbVal,
-        ecart_especes_cents:     ecartEsp,
-        ecart_cb_cents:          ecartCbVal,
-        commentaire:             commentaire.trim() || null,
-        statut:                  hasEcart ? "ecart_signale" : "valide",
+      const ecart = await rpc("compter_caisse", {
+        p_caisse_id: comptageModal.session.id, p_reel_especes_cents: especes, p_reel_cb_cents: cb, p_commentaire: commentaire.trim() || null,
       });
-      if (error) throw error;
-
-      showNotification(
-        hasEcart ? "Comptage enregistré — écart détecté !" : "Comptage OK, aucun écart.",
-        hasEcart ? "error" : "success"
-      );
+      showNotification(ecart ? "Comptage enregistré : il y a un écart." : "Comptage enregistré, aucun écart.", ecart ? "error" : "success");
       setComptageModal(null);
       fetchAll();
     } catch (err) {
-      showNotification("Erreur : " + err.message, "error");
+      showNotification(err.message, "error");
     } finally {
       setSavingComptage(false);
     }
@@ -259,15 +185,10 @@ export default function AdminComptage() {
   // ── Voir le détail des transactions d'une session ─────────────────────────
   const handleVoirDetail = async (session, allSessions = null) => {
     setDetailSession(session);
+    setDetailTx([]);
     setLoadingDetail(true);
     try {
-      const ids = allSessions ? allSessions.map(s => s.id) : [session.id];
-      const { data } = await supabase
-        .from("comptabilite")
-        .select("*")
-        .in("caisse_id", ids)
-        .order("created_at", { ascending: true });
-      setDetailTx(data || []);
+      setDetailTx(await transactionsDe((allSessions ?? [session]).map((s) => s.id)));
     } catch {
       showNotification("Erreur chargement des transactions.", "error");
     } finally {
@@ -278,34 +199,21 @@ export default function AdminComptage() {
   // ── Export CSV des comptages ───────────────────────────────────────────────
   const exportComptagesCSV = () => {
     if (!comptages.length) return showNotification("Aucun comptage à exporter.", "info");
-    const headers = ["Date","Vendeur","Déclenché par","Théo Espèces","Réel Espèces","Écart Espèces","Théo CB","Réel CB","Écart CB","Stripe","Commentaire","Statut"];
-    const rows = comptages.map(c => [
-      fmtDateHeure(c.created_at),
-      c.vendeur_email,
-      c.declencheur_email,
-      fmt(c.theorique_especes_cents),
-      fmt(c.reel_especes_cents),
-      fmt(c.ecart_especes_cents),
-      fmt(c.theorique_cb_cents),
-      fmt(c.reel_cb_cents),
-      fmt(c.ecart_cb_cents),
-      fmt(c.theorique_stripe_cents),
-      c.commentaire || "",
-      c.statut,
-    ].map(v => `"${String(v).replace(/"/g, '""')}"`).join(";"));
-    const csv  = "﻿" + headers.join(";") + "\n" + rows.join("\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement("a");
-    a.href = url; a.download = `comptages_caisse_${new Date().toISOString().slice(0,10)}.csv`;
-    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    telechargerCsv(`comptages_caisse_${dateDuJour()}.csv`,
+      ["Date", "Vendeur", "Compté par", "Espèces attendues", "Espèces comptées", "Écart espèces", "CB attendue", "CB comptée", "Écart CB", "Stripe", "Commentaire", "Statut"],
+      comptages.map((c) => [
+        fmtDateHeure(c.created_at), c.vendeur_email, c.declencheur_email,
+        ...[c.theorique_especes_cents, c.reel_especes_cents, c.ecart_especes_cents, c.theorique_cb_cents, c.reel_cb_cents, c.ecart_cb_cents, c.theorique_stripe_cents]
+          .map((m) => (m == null ? "" : fmt(m).replace(".", ","))),
+        c.commentaire, c.statut === "ecart_signale" ? "Écart" : "OK",
+      ]));
   };
 
   // ── Filtres ────────────────────────────────────────────────────────────────
   const filteredSessions = sessions.filter((s) => {
     if (filterStatut && s.statut !== filterStatut) return false;
     if (filterDate) {
-      const d = new Date(s.created_at).toISOString().slice(0, 10);
+      const d = dateDuJour(s.created_at);
       if (d !== filterDate) return false;
     }
     return true;
@@ -313,16 +221,16 @@ export default function AdminComptage() {
 
   // ── Stats ──────────────────────────────────────────────────────────────────
   const openSessions      = sessions.filter(s => s.statut === "ouverte");
-  const closedWithEcart   = sessions.filter(s => s.statut === "cloturee" && (Math.abs(s.ecart_especes_cents || 0) + Math.abs(s.ecart_cb_cents || 0)) > 5);
+  const closedWithEcart   = sessions.filter(s => s.statut === "cloturee" && (Math.abs(s.ecart_especes_cents || 0) + Math.abs(s.ecart_cb_cents || 0)) > 0);
   const comptagesKo       = comptages.filter(c => c.statut === "ecart_signale");
 
   // ── Modal : calcul temps réel de l'écart ──────────────────────────────────
-  const modalEcartEsp = comptageModal && reelEspeces !== ""
-    ? Math.round(parseFloat(reelEspeces) * 100) - comptageModal.theorique.especes
-    : null;
-  const modalEcartCb = comptageModal && reelCb !== ""
-    ? Math.round(parseFloat(reelCb) * 100) - comptageModal.theorique.cb
-    : null;
+  const ecartEnDirect = (saisie, attendu) => {
+    const compte = lireSaisie(saisie);
+    return comptageModal && compte !== null ? compte - attendu : null;
+  };
+  const modalEcartEsp = ecartEnDirect(reelEspeces, comptageModal?.theorique.especes);
+  const modalEcartCb = ecartEnDirect(reelCb, comptageModal?.theorique.cb);
 
   // ─────────────────────────────────────────────────────────────────────────
   return (
@@ -524,7 +432,7 @@ export default function AdminComptage() {
                           {/* Écart */}
                           <td className="p-4">
                             {session.statut === "cloturee" ? (
-                              ecartTotal > 5 ? (
+                              ecartTotal > 0 ? (
                                 <div className="space-y-1">
                                   {session.ecart_especes_cents !== 0 && session.ecart_especes_cents != null && (
                                     <span className="flex items-center gap-1 text-xs font-bold text-red-600">
@@ -800,7 +708,7 @@ export default function AdminComptage() {
                         <p className="text-xs text-slate-400">{session.vendeur_email}</p>
                         {nbCaisses > 1 && (
                           <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 rounded-full text-[10px] font-black">
-                            ⚠ {nbCaisses} caisses ouvertes
+                            {nbCaisses} caisses ouvertes
                           </span>
                         )}
                       </div>
@@ -857,6 +765,9 @@ export default function AdminComptage() {
                                 {' · '}<span className="text-slate-400">{th.nbTx} tx</span>
                               </p>
                             </div>
+                            <button onClick={() => handleOuvrirComptage(s)} className="shrink-0 ml-auto mr-2 px-3 py-1.5 rounded-lg text-xs font-bold bg-violet-100 text-violet-700 hover:bg-violet-200">
+                              Compter
+                            </button>
                             <button
                               onClick={() => handleClotureForcee([s])}
                               className="shrink-0 flex items-center gap-1 px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[10px] font-black transition-all"
@@ -879,7 +790,9 @@ export default function AdminComptage() {
                         <FiEye size={12} /> Voir les transactions
                       </button>
                       <button
-                        onClick={() => { setShowCaissesActives(false); handleOuvrirComptage(session, sessions); }}
+                        disabled={nbCaisses > 1}
+                      title={nbCaisses > 1 ? "Ce vendeur a plusieurs caisses : comptez-les une par une" : undefined}
+                      onClick={() => handleOuvrirComptage(session)}
                         className="flex-1 py-2 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-sm shadow-violet-500/20"
                       >
                         <FiTarget size={12} /> Lancer le comptage
@@ -889,7 +802,7 @@ export default function AdminComptage() {
                       onClick={() => handleClotureForcee(sessions)}
                       className="w-full py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-all shadow-sm shadow-red-500/20"
                     >
-                      <FiPower size={12} /> CLÔTURE URGENCE {nbCaisses > 1 ? `TOUTES (${nbCaisses} caisses)` : ''} — Sans comptage
+                      <FiPower size={12} /> Clôturer sans comptage {nbCaisses > 1 ? `(${nbCaisses} caisses)` : ''}
                     </button>
                   </div>
                 </div>
@@ -1000,12 +913,10 @@ export default function AdminComptage() {
                       <FiDollarSign size={11} /> Espèces dans le tiroir (€)
                     </label>
                     <input
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      type="text"
+                      inputMode="decimal"
                       value={reelEspeces}
                       onChange={(e) => setReelEspeces(e.target.value)}
-                      onWheel={(e) => e.target.blur()}
                       placeholder={fmt(comptageModal.theorique.especes)}
                       className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-xl font-black text-slate-800 dark:text-white outline-none focus:border-violet-500 transition-colors"
                     />
@@ -1015,12 +926,10 @@ export default function AdminComptage() {
                       <FiCreditCard size={11} /> CB / Terminal (€)
                     </label>
                     <input
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      type="text"
+                      inputMode="decimal"
                       value={reelCb}
                       onChange={(e) => setReelCb(e.target.value)}
-                      onWheel={(e) => e.target.blur()}
                       placeholder={fmt(comptageModal.theorique.cb)}
                       className="w-full px-4 py-3 bg-slate-50 dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-xl font-black text-slate-800 dark:text-white outline-none focus:border-violet-500 transition-colors"
                     />

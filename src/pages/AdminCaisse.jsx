@@ -1,5 +1,7 @@
-import { useState, useEffect } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import { supabase, toutCharger } from "../lib/supabase";
+import { useNotification } from "../contexts/NotificationContext";
+import { dateDuJour, formatJour, montant as formatMontant, telechargerCsv } from "../lib/outils";
 import {
   FiCreditCard, FiDollarSign, FiCalendar,
   FiLock, FiMonitor, FiPrinter,
@@ -13,6 +15,13 @@ function getPaiementBadge(tx) {
   const montant = Number(tx.montant_cents);
   const isNegatif = montant < 0;
 
+  if (tx.type_mouvement === "retrait_caisse") {
+    return (
+      <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded-lg bg-slate-200 text-slate-700">
+        <FiArrowDownRight /> Retrait caisse
+      </span>
+    );
+  }
   if (isNegatif) {
     return (
       <span className="px-3 py-1 bg-red-100 text-red-700 rounded-full text-xs font-bold flex items-center gap-1 w-max">
@@ -45,11 +54,10 @@ function getPaiementBadge(tx) {
 }
 
 export default function AdminCaisse() {
-  const [transactions, setTransactions]       = useState([]);
+  const { showNotification } = useNotification();
   const [allTransactions, setAllTransactions] = useState([]);
-  const [loadingDaily, setLoadingDaily]       = useState(true);
   const [loadingGlobal, setLoadingGlobal]     = useState(true);
-  const [selectedDate, setSelectedDate]       = useState(new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate]       = useState(dateDuJour());
 
   // Modale historique
   const [isHistoryModalOpen, setIsHistoryModalOpen] = useState(false);
@@ -57,100 +65,45 @@ export default function AdminCaisse() {
   const [filterMoyen, setFilterMoyen]               = useState("");
   const [filterType, setFilterType]                 = useState("");
 
-  useEffect(() => { fetchGlobalTransactions(); }, []);
-  useEffect(() => { fetchDailyTransactions(selectedDate); }, [selectedDate]);
-
-  const fetchGlobalTransactions = async () => {
+  const charger = useCallback(async () => {
     try {
-      setLoadingGlobal(true);
-      const { data, error } = await supabase
-        .from('comptabilite')
-        .select('*')
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      setAllTransactions(data || []);
-    } catch (err) { console.error("Erreur chargement global :", err); }
-    finally { setLoadingGlobal(false); }
-  };
+      setAllTransactions(await toutCharger(() => supabase.from("comptabilite").select("*").order("created_at", { ascending: false }).order("id")));
+    } catch {
+      showNotification("La comptabilité n'a pas pu être chargée.", "error");
+    } finally {
+      setLoadingGlobal(false);
+    }
+  }, [showNotification]);
 
-  const fetchDailyTransactions = async (dateStr) => {
-    try {
-      setLoadingDaily(true);
-      const startOfDay = new Date(dateStr); startOfDay.setHours(0, 0, 0, 0);
-      const endOfDay   = new Date(dateStr); endOfDay.setHours(23, 59, 59, 999);
+   
+  useEffect(() => { charger(); }, [charger]);
 
-      const { data, error } = await supabase
-        .from('comptabilite')
-        .select('*')
-        .gte('created_at', startOfDay.toISOString())
-        .lte('created_at', endOfDay.toISOString())
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-      setTransactions(data || []);
-    } catch (err) { console.error("Erreur chargement jour :", err); }
-    finally { setLoadingDaily(false); }
-  };
+  const transactions = allTransactions.filter((tx) => dateDuJour(tx.created_at) === selectedDate);
 
-  // ── Export CSV enrichi pour la nouvelle table comptabilite ─────────────────
-  const handleExportCSV = (dataToExport, filename) => {
-    if (!dataToExport || dataToExport.length === 0) return alert("Aucune donnée à exporter.");
-
-    // En-têtes mis à jour pour correspondre exactement à la table comptabilite
-    const headers = [
-      "ID Transaction", 
-      "Date & Heure", 
-      "Type de Mouvement", 
-      "Moyen de Paiement", 
-      "Numéro Ticket",
-      "Commande ID", 
-      "Email Opérateur", 
-      "Montant (€)", 
-      "Motif", 
-      "Notes", 
-      "Référence Externe"
-    ];
-
-    const rows = dataToExport.map(tx => {
-      // Conversion du montant en euros avec format français (virgule)
-      const montant = (Number(tx.montant_cents) / 100).toFixed(2).replace('.', ',');
-      
-      return [
-        tx.id || "",
-        new Date(tx.created_at).toLocaleString('fr-FR'),
-        tx.type_mouvement || "",
-        tx.moyen_paiement || "",
-        tx.ticket_num || "",
-        tx.commande_id || "",
-        tx.operateur_email || "",
-        montant,
-        tx.motif || "",
-        tx.notes || "",
-        tx.reference_externe || "",
-      ].map(v => `"${String(v).replace(/"/g, '""')}"`).join(";"); // Formatage robuste pour éviter les bugs avec les points-virgules dans les notes
-    });
-
-    const csv   = "\uFEFF" + headers.join(";") + "\n" + rows.join("\n"); // \uFEFF pour forcer l'UTF-8 sur Excel
-    const blob  = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url   = URL.createObjectURL(blob);
-    const link  = document.createElement("a");
-    link.href   = url;
-    link.setAttribute("download", `${filename}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const handleExportCSV = (lignes, nom) => {
+    if (lignes.length === 0) return showNotification("Aucune ligne à exporter.", "info");
+    telechargerCsv(`${nom}.csv`,
+      ["Date et heure", "Type", "Moyen de paiement", "N° ticket", "Opérateur", "Montant (€)", "Motif", "Notes", "Référence", "Identifiant"],
+      lignes.map((tx) => [
+        new Date(tx.created_at).toLocaleString("fr-FR"), tx.type_mouvement, tx.moyen_paiement, tx.ticket_num, tx.operateur_email,
+        formatMontant(tx.montant_cents).replace(".", ","), tx.motif, tx.notes, tx.reference_externe, tx.id,
+      ]));
   };
 
   // ── Calculs globaux ────────────────────────────────────────────────────────
-  const calcTotaux = (txList) => {
-    let stripe = 0, cb = 0, especes = 0, entrees = 0, sorties = 0;
-    txList.forEach(tx => {
-      const m = (Number(tx.montant_cents) || 0) / 100;
-      if (m >= 0) entrees += m; else sorties += m;
-      if (tx.moyen_paiement === 'stripe_web' || tx.moyen_paiement === 'stripe_guichet') stripe  += m;
-      else if (tx.moyen_paiement === 'cb')                                               cb      += m;
-      else if (tx.moyen_paiement === 'especes')                                          especes += m;
-    });
-    return { stripe, cb, especes, entrees, sorties, net: entrees + sorties, physique: cb + especes };
+  // Le fond, les ajouts et les retraits d'espèces ne sont pas des ventes : ils sont comptés à part
+  const calcTotaux = (lignes) => {
+    const c = { stripe: 0, cb: 0, especes: 0, entrees: 0, sorties: 0, tiroir: 0 };
+    for (const { montant_cents: m, moyen_paiement: moyen, type_mouvement: type } of lignes) {
+      if (type !== "encaissement" && type !== "annulation") {
+        c.tiroir += m;
+        continue;
+      }
+      c[moyen.startsWith("stripe") ? "stripe" : moyen] += m;
+      c[type === "encaissement" ? "entrees" : "sorties"] += m;
+    }
+    const enEuros = Object.fromEntries(Object.entries(c).map(([cle, valeur]) => [cle, valeur / 100]));
+    return { ...enEuros, net: (c.entrees + c.sorties) / 100, physique: (c.cb + c.especes) / 100 };
   };
 
   const global = calcTotaux(allTransactions);
@@ -195,7 +148,7 @@ export default function AdminCaisse() {
             </div>
             Tableau de Bord Comptable
           </h2>
-          <p className="text-slate-500 text-sm mt-2 font-medium">Table <code className="bg-slate-100 dark:bg-slate-700 px-1.5 py-0.5 rounded text-xs font-mono">comptabilite</code> — chaque centime tracé, immuable.</p>
+          <p className="text-slate-500 text-sm mt-2 font-medium">Toutes les ventes et tous les mouvements de caisse.</p>
         </div>
         <div className="flex gap-3">
           <button
@@ -205,7 +158,8 @@ export default function AdminCaisse() {
             <FiDatabase /> Historique complet
           </button>
           <button
-            onClick={fetchGlobalTransactions}
+            aria-label="Actualiser"
+            onClick={charger}
             className="px-4 py-3 bg-white dark:bg-slate-700 border border-slate-200 dark:border-slate-600 text-slate-600 dark:text-slate-300 rounded-2xl hover:bg-slate-50 transition-all font-bold text-sm"
           >
             ↻
@@ -228,16 +182,16 @@ export default function AdminCaisse() {
               {/* Net global */}
               <div className="bg-slate-900 p-6 rounded-3xl shadow-xl text-white flex flex-col justify-between relative overflow-hidden">
                 <div className="z-10">
-                  <p className="text-xs font-bold text-blue-400 uppercase">Solde Net Global</p>
+                  <p className="text-xs font-bold text-blue-400 uppercase">Ventes nettes</p>
                   <h3 className="text-4xl font-black mt-2">{global.net.toFixed(2)} €</h3>
                 </div>
-                <p className="text-xs text-slate-400 mt-4 font-medium z-10">{allTransactions.length} mouvements tracés</p>
+                <p className="text-xs text-slate-400 mt-4 font-medium z-10">Hors fonds, ajouts et retraits de caisse ({global.tiroir.toFixed(2)} €)</p>
                 <FiPieChart className="absolute -right-4 -bottom-4 text-8xl text-white/5" />
               </div>
 
               {/* Caisse physique */}
               <div className="bg-white dark:bg-slate-800 p-6 rounded-3xl shadow-sm border border-slate-200 dark:border-slate-700">
-                <p className="text-xs font-bold text-slate-500 uppercase text-center">Caisse Physique (CB + Espèces)</p>
+                <p className="text-xs font-bold text-slate-500 uppercase text-center">Guichet (CB + espèces)</p>
                 <h3 className="text-3xl font-black text-slate-800 dark:text-white mt-2 text-center">{global.physique.toFixed(2)} €</h3>
                 <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-700 flex justify-around">
                   <div className="text-center">
@@ -315,22 +269,22 @@ export default function AdminCaisse() {
           />
         </div>
 
-        {loadingDaily ? (
+        {loadingGlobal ? (
           <div className="h-32 flex flex-col items-center justify-center animate-pulse text-slate-500 font-bold">Calcul de la journée…</div>
         ) : (
           <>
             <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
               <div className="bg-slate-800 p-6 rounded-3xl shadow-lg text-white flex flex-col justify-between">
                 <div>
-                  <p className="text-xs font-bold text-slate-400 uppercase">Solde Net du Jour</p>
+                  <p className="text-xs font-bold text-slate-400 uppercase">Ventes nettes du jour</p>
                   <h3 className="text-4xl font-black mt-2 text-emerald-400">{daily.net.toFixed(2)} €</h3>
                 </div>
-                <p className="text-xs text-slate-400 mt-4 font-medium">{transactions.length} mouvements</p>
+                <p className="text-xs text-slate-400 mt-4 font-medium">Hors fonds, ajouts et retraits ({daily.tiroir.toFixed(2)} €)</p>
               </div>
 
               <div className="bg-white dark:bg-slate-800 p-6 rounded-3xl shadow-sm border-2 border-emerald-500 flex flex-col justify-between">
                 <div>
-                  <p className="text-xs font-bold text-emerald-600 uppercase text-center">Caisse Physique Jour</p>
+                  <p className="text-xs font-bold text-emerald-600 uppercase text-center">Guichet du jour</p>
                   <h3 className="text-3xl font-black text-slate-800 dark:text-white mt-2 text-center">{daily.physique.toFixed(2)} €</h3>
                 </div>
                 <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-700 flex justify-around">
@@ -371,7 +325,7 @@ export default function AdminCaisse() {
             <div className="bg-white dark:bg-slate-800 rounded-3xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
               <div className="p-6 border-b border-slate-100 dark:border-slate-700 flex justify-between items-center bg-slate-50/50">
                 <h3 className="font-black text-slate-800 dark:text-white text-lg">
-                  Mouvements du {new Date(selectedDate).toLocaleDateString('fr-FR')}
+                  Mouvements du {formatJour(selectedDate)}
                 </h3>
                 <div className="flex gap-2">
                   <button

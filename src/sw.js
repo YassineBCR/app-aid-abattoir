@@ -5,9 +5,9 @@ precacheAndRoute(self.__WB_MANIFEST);
 
 // ── Réception d'une notification push ─────────────────────────────────────
 self.addEventListener('push', (event) => {
-  const data = event.data ? event.data.json() : {};
+  const data = event.data?.json() ?? {};
 
-  const title = data.title || 'Pro Abattoir';
+  const title = data.title || 'Abattoir';
   const options = {
     body:    data.body  || 'Vous avez un nouveau message',
     icon:    '/pwa-192x192.png',
@@ -24,18 +24,15 @@ self.addEventListener('push', (event) => {
 // ── Clic sur la notification ───────────────────────────────────────────────
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const targetUrl = event.notification.data?.url || '/';
+  // Seules les pages de l'application peuvent être ouvertes
+  const cible = new URL(event.notification.data?.url || '/', self.location.origin);
+  const url = cible.origin === self.location.origin ? cible.href : self.location.origin;
 
   event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
-      // Si une fenêtre est déjà ouverte → focus
-      for (const client of list) {
-        if (client.url.includes(self.location.origin) && 'focus' in client) {
-          return client.focus();
-        }
-      }
-      // Sinon → ouvrir l'app
-      return clients.openWindow(targetUrl);
+    self.clients.matchAll({ type: 'window' }).then(async (fenetres) => {
+      if (fenetres.length === 0) return self.clients.openWindow(url);
+      const fenetre = await fenetres[0].focus();
+      if (fenetre.url !== url) await fenetre.navigate(url);
     })
   );
 });

@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import { exiger, supabase } from "../lib/supabase";
+import { useNotification } from "../contexts/NotificationContext";
+import { euros, filtreRecherche } from "../lib/outils";
 import { FiSearch, FiUser, FiCheckCircle, FiCreditCard, FiPackage } from "react-icons/fi";
 
 export default function Vendeur() {
@@ -7,40 +9,35 @@ export default function Vendeur() {
   const [inbox, setInbox] = useState([]);
   const [searchTerm, setSearchTerm] = useState("");
 
-  useEffect(() => {
-    fetchInbox();
-    const subscription = supabase
-      .channel('public:commandes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'commandes' }, () => { fetchInbox(); })
-      .subscribe();
-    return () => { supabase.removeChannel(subscription); };
-  }, []);
+  const { showNotification } = useNotification();
 
-  async function fetchInbox() {
-    setLoadingInbox(true);
+  const charger = useCallback(async () => {
+    let requete = supabase.from("commandes").select("*").in("statut", ["acompte_paye", "en_attente_caisse", "paye_integralement", "validee", "bouclee"]);
+    const texte = searchTerm.trim();
+    if (/^\d{1,6}$/.test(texte)) requete = requete.eq("ticket_num", Number(texte));
+    else if (texte) requete = requete.or(filtreRecherche(texte, ["contact_last_name", "contact_first_name", "sacrifice_name", "contact_phone"]));
     try {
-      const { data, error } = await supabase
-        .from("commandes")
-        .select(`*, creneaux_horaires ( date, heure_debut, heure_fin )`)
-        // On affiche toutes les commandes qui ont passé l'étape du paiement Stripe
-        .in("statut", ["acompte_paye", "en_attente_caisse", "paye_integralement"])
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      setInbox(data || []);
-    } catch (error) {
-      console.error("Erreur chargement:", error);
+      setInbox(await exiger(requete.order("reserve_le", { ascending: false, nullsFirst: false }).order("id").limit(100)));
+    } catch {
+      showNotification("Les commandes n'ont pas pu être chargées.", "error");
     } finally {
       setLoadingInbox(false);
     }
-  }
+  }, [searchTerm, showNotification]);
 
-  const filteredInbox = inbox.filter((cmd) => {
-    const search = searchTerm.toLowerCase();
-    const name = (cmd.contact_last_name + " " + cmd.contact_first_name + " " + cmd.sacrifice_name).toLowerCase();
-    const ticket = (cmd.ticket_num || "").toString();
-    return name.includes(search) || ticket.includes(search);
-  });
+  useEffect(() => {
+    let attente = setTimeout(charger, 300);
+    const canal = supabase.channel("dernieres-commandes")
+      .on("postgres_changes", { event: "*", schema: "public", table: "commandes" }, () => {
+        clearTimeout(attente);
+        attente = setTimeout(charger, 1500);
+      })
+      .subscribe();
+    return () => {
+      clearTimeout(attente);
+      supabase.removeChannel(canal);
+    };
+  }, [charger]);
 
   return (
     <div className="max-w-6xl mx-auto space-y-6">
@@ -48,10 +45,10 @@ export default function Vendeur() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <FiPackage className="text-teal-500" />
-            Historique des Commandes
+            Dernières commandes
           </h1>
           <p className="text-slate-500 dark:text-slate-400 text-sm mt-1">
-            Flux en direct de toutes les réservations validées par un paiement Stripe.
+            Les 100 dernières réservations payées, en direct.
           </p>
         </div>
         
@@ -71,13 +68,13 @@ export default function Vendeur() {
         <div className="flex justify-center py-12">
             <div className="w-10 h-10 border-4 border-teal-200 border-t-teal-600 rounded-full animate-spin"></div>
         </div>
-      ) : filteredInbox.length === 0 ? (
+      ) : inbox.length === 0 ? (
         <div className="text-center py-12 bg-white dark:bg-slate-800 rounded-2xl shadow border border-slate-200 dark:border-slate-700">
           <p className="text-slate-500 dark:text-slate-400 font-medium">Aucune commande confirmée pour le moment.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4"> 
-          {filteredInbox.map((cmd) => (
+          {inbox.map((cmd) => (
             <div key={cmd.id} className="bg-white dark:bg-slate-800 p-5 rounded-xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-col md:flex-row gap-6 items-center hover:shadow-md transition-shadow">
               
               {/* Badge Ticket */}
@@ -96,7 +93,7 @@ export default function Vendeur() {
                 <div className="flex items-center justify-center md:justify-start gap-4 text-sm text-slate-500">
                     <span className="flex items-center gap-1 font-medium bg-slate-100 dark:bg-slate-800 px-2 py-1 rounded">
                         <FiCheckCircle className="text-teal-500" /> 
-                        Payé le {new Date(cmd.created_at).toLocaleDateString('fr-FR')} à {new Date(cmd.created_at).toLocaleTimeString('fr-FR', {hour: '2-digit', minute:'2-digit'})}
+                        Réservé le {new Date(cmd.reserve_le ?? cmd.created_at).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" })}
                     </span>
                 </div>
               </div>
@@ -108,10 +105,10 @@ export default function Vendeur() {
                       cmd.statut === 'en_attente_caisse' ? 'bg-emerald-50 text-emerald-700 border-emerald-200' :
                       'bg-teal-50 text-teal-700 border-teal-200'}`}
                 >
-                  {cmd.statut === 'paye_integralement' ? "Caisse Clôturée" : cmd.statut === 'en_attente_caisse' ? "Mouton attribué" : "Acompte Payé"}
+                  {cmd.statut === "acompte_paye" ? "Acompte payé" : cmd.statut === "bouclee" ? "Bouclé" : cmd.statut === "en_attente_caisse" ? "À payer" : "Payé"}
                 </div>
                 <div className="text-xs text-slate-400 flex items-center gap-1 font-mono px-2 py-1 rounded">
-                  <FiCreditCard /> Stripe : {(cmd.acompte_cents / 100).toFixed(2)} €
+                  <FiCreditCard /> Payé : {euros(cmd.montant_paye_cents)} sur {euros(cmd.montant_total_cents)}
                 </div>
               </div>
 

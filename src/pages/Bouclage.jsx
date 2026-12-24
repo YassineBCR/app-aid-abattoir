@@ -1,13 +1,13 @@
 import { useState, useEffect } from "react";
-import { supabase } from "../lib/supabase";
+import { exiger, rpc, supabase } from "../lib/supabase";
+import { euros, heure, lireQrCode, nomDuJour, statutMetier } from "../lib/outils";
 import { useNotification } from "../contexts/NotificationContext";
 import { Scanner } from "@yudiel/react-qr-scanner";
 import { 
   FiSearch, FiCamera, FiX, FiCheckCircle, FiTag, FiUser, FiLoader, FiAlertTriangle, FiDelete
 } from "react-icons/fi";
-import { logAction } from "../lib/logger";
 
-// 👉 PAVÉ NUMÉRIQUE TACTILE
+// PAVÉ NUMÉRIQUE TACTILE
 const PaveNumerique = ({ value, onChange, showFR = false }) => {
   const handleKey = (k) => {
     if (k === 'EFFACER') {
@@ -68,167 +68,81 @@ export default function Bouclage() {
   const [processing, setProcessing] = useState(false);
 
   useEffect(() => {
-    const fetchJours = async () => {
-      const { data } = await supabase.from("jours_fete").select("*");
-      setJoursConfig(data || []);
-    };
-    fetchJours();
+    exiger(supabase.from("jours_fete").select("*")).then(setJoursConfig).catch(() => {});
   }, []);
 
-  const getJourLabel = (dateStr) => {
-    if (!dateStr) return "SANS CRÉNEAU";
-    const j = joursConfig.find(jd => jd.date_fete === dateStr);
-    return j ? `Jour ${j.numero}` : `Date inconnue`;
+  const getJourLabel = (date) => nomDuJour(joursConfig, date);
+
+  const fermer = () => {
+    setCommande(null);
+    setSearchInput("");
+    setNumeroBoucle("");
   };
 
-  const handleSearch = async (e, overrideVal = null) => {
-    if (e) e.preventDefault();
-    const val = overrideVal || searchInput;
-    if (!val) return;
-    
-    setLoading(true); 
-    setCommande(null); 
+  const chercher = async ({ id, ticket }) => {
+    setLoading(true);
+    setCommande(null);
     setShowScanner(false);
-    
     try {
-      const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
-      
-      let query = supabase.from("commandes").select("*, creneaux_horaires(*)");
-      
-      if (isUUID) {
-          query = query.eq("id", val);
-      } else {
-          query = query.eq("ticket_num", val.toString().trim());
-      }
-
-      const { data, error } = await query.maybeSingle();
-
-      if (error) throw error;
-      
-      if (!data) {
-        showNotification("Dossier introuvable.", "error");
+      const base = supabase.from("commandes").select("*, creneaux_horaires(*)");
+      const resultats = await exiger(id ? base.eq("id", id) : base.eq("ticket_num", ticket));
+      // Un dossier annulé garde son numéro : le dossier actif passe devant
+      const trouve = resultats.find((c) => statutMetier(c) !== "annule") ?? resultats[0];
+      const refus = {
+        libre: "Ce ticket n'a pas encore de client.",
+        annule: "Cette réservation est annulée.",
+        bouclee: `Agneau déjà bouclé (boucle ${trouve?.numero_boucle || "non notée"}).`,
+      }[trouve && statutMetier(trouve)];
+      if (!trouve || refus) {
+        showNotification(refus ? `Ticket #${trouve.ticket_num} : ${refus}` : "Dossier introuvable.", "error");
         setSearchInput("");
-      } else if (data.statut === 'bouclee') {
-        showNotification(`IMPOSSIBLE — AGNEAU DÉJÀ BOUCLÉ (Ticket #${data.ticket_num})`, "error");
-        setSearchInput("");
-      } else {
-        setCommande(data);
-        setNumeroBoucle("");
-        setSearchInput(data.ticket_num?.toString() || "");
+        return;
       }
-    } catch (err) {
-      console.error(err);
-      showNotification("Erreur de recherche.", "error");
+      setCommande(trouve);
+      setNumeroBoucle("");
+    } catch {
+      showNotification("La recherche a échoué. Réessayez.", "error");
     } finally {
       setLoading(false);
     }
   };
 
-  const handleScan = (result) => {
-    if (result) {
-      const rawValue = result[0]?.rawValue || result?.rawValue || result;
-      if (rawValue) {
-        try {
-           const parsed = JSON.parse(rawValue);
-           if (parsed.ticket_num) handleSearch(null, parsed.ticket_num);
-           else if (parsed.id) handleSearch(null, parsed.id);
-           else handleSearch(null, rawValue);
-        } catch { handleSearch(null, rawValue); }
-      }
-    }
+  const handleSearch = (e) => {
+    e?.preventDefault();
+    const numero = Number(searchInput.trim());
+    if (!Number.isInteger(numero) || numero <= 0) return showNotification("Entrez un numéro de ticket.", "error");
+    chercher({ ticket: numero });
   };
 
-  // BOUTON DE GAUCHE : Valide l'agneau mais garde le ticket ouvert pour en ajouter un autre
-  const validerEtGarder = async (e) => {
-    if (e) e.preventDefault();
+  const handleScan = (resultat) => {
+    const billet = lireQrCode(resultat);
+    if (billet) chercher(billet);
+    else if (resultat?.length) showNotification("Ce QR code n'est pas un billet.", "error");
+  };
+
+  const estPaye = commande && ["paye", "bouclee"].includes(statutMetier(commande));
+
+  /** garder : laisse le dossier ouvert pour poser une autre boucle. La base refuse un dossier non payé. */
+  const boucler = async (garder) => {
     setProcessing(true);
-    
-    // 👉 VÉRIFICATION DE SÉCURITÉ : Le client a-t-il payé la totalité ?
-    const estPaye = commande.statut === 'paye_integralement' || commande.statut === 'validee' || commande.statut === 'bouclee';
-    if (!estPaye) {
-        showNotification("Action refusée : le client n'a pas payé la totalité de sa commande !", "error");
-        setProcessing(false);
-        return;
-    }
-
     try {
-      let newBoucles = commande.numero_boucle || "";
-      if (numeroBoucle.trim()) {
-          newBoucles = newBoucles ? `${newBoucles}, ${numeroBoucle.trim()}` : numeroBoucle.trim();
-      }
-
-      const { error } = await supabase
-        .from("commandes")
-        .update({ 
-            numero_boucle: newBoucles,
-            statut: 'bouclee'
-        })
-        .eq("id", commande.id);
-
-      if (error) throw error;
-
-      logAction('MODIFICATION', 'BOUCLAGE', { ticket: commande.ticket_num, boucle: numeroBoucle || "Aucune" });
-      showNotification(`Agneau validé ! Prêt pour le suivant.`, "success");
-      
-      setCommande({ ...commande, numero_boucle: newBoucles, statut: 'bouclee' });
-      setNumeroBoucle("");
-    } catch (err) {
-      showNotification("Erreur lors de l'enregistrement.", "error");
+      const boucles = await rpc("boucler", { p_commande_id: commande.id, p_numero_boucle: numeroBoucle });
+      showNotification(garder ? "Boucle enregistrée. Vous pouvez en ajouter une autre." : `Ticket #${commande.ticket_num} bouclé.`, "success");
+      if (garder) {
+        setCommande({ ...commande, numero_boucle: boucles, statut: "bouclee" });
+        setNumeroBoucle("");
+      } else fermer();
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
     } finally {
       setProcessing(false);
     }
   };
 
-  // BOUTON DE DROITE : Valide l'agneau et ferme le ticket
-  const validerBouclage = async (e) => {
-    if (e) e.preventDefault();
-    setProcessing(true);
-    
-    // 👉 VÉRIFICATION DE SÉCURITÉ : Le client a-t-il payé la totalité ?
-    const estPaye = commande.statut === 'paye_integralement' || commande.statut === 'validee' || commande.statut === 'bouclee';
-    if (!estPaye) {
-        showNotification("Action refusée : le client n'a pas payé la totalité de sa commande !", "error");
-        setProcessing(false);
-        return;
-    }
-
-    try {
-      let newBoucles = commande.numero_boucle || "";
-      if (numeroBoucle.trim()) {
-          newBoucles = newBoucles ? `${newBoucles}, ${numeroBoucle.trim()}` : numeroBoucle.trim();
-      }
-
-      const { error } = await supabase
-        .from("commandes")
-        .update({ 
-            numero_boucle: newBoucles,
-            statut: 'bouclee'
-        })
-        .eq("id", commande.id);
-
-      if (error) throw error;
-
-      logAction('MODIFICATION', 'BOUCLAGE', { ticket: commande.ticket_num, boucle: numeroBoucle || "Aucune" });
-      showNotification(`Validé et terminé !`, "success");
-      
-      setCommande(null);
-      setSearchInput("");
-      setNumeroBoucle("");
-    } catch (err) {
-      showNotification("Erreur lors de l'enregistrement.", "error");
-    } finally {
-      setProcessing(false);
-    }
-  };
-
-  const renderStatutPaiement = (statut) => {
-      if (statut === 'paye_integralement' || statut === 'validee' || statut === 'bouclee') {
-          return <p className="font-black text-emerald-600 flex items-center gap-1"><FiCheckCircle/> {statut === 'bouclee' ? "Payé & Bouclé" : "100% Payé"}</p>;
-      } else if (statut === 'acompte_paye') {
-          return <p className="font-black text-orange-500 flex items-center gap-1"><FiAlertTriangle/> Acompte</p>;
-      } else {
-          return <p className="font-black text-red-500 flex items-center gap-1"><FiAlertTriangle/> Impayé</p>;
-      }
+  const renderStatutPaiement = () => {
+    if (estPaye) return <p className="text-emerald-600 font-black flex items-center gap-2"><FiCheckCircle /> Payé en totalité</p>;
+    const reste = commande.montant_total_cents - commande.montant_paye_cents;
+    return <p className="text-red-600 font-black flex items-center gap-2"><FiAlertTriangle /> Reste {euros(reste)} à payer</p>;
   };
 
   return (
@@ -319,14 +233,14 @@ export default function Bouclage() {
                               {getJourLabel(commande.creneaux_horaires?.date)}
                               {commande.creneaux_horaires?.heure_debut && (
                                   <span className="text-sm ml-1 opacity-80 font-bold">
-                                      à {commande.creneaux_horaires.heure_debut.slice(0, 5)}
+                                      à {heure(commande.creneaux_horaires.heure_debut)}
                                   </span>
                               )}
                           </p>
                       </div>
                       <div className="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-100 dark:border-slate-700">
                           <p className="text-xs font-bold text-slate-400 uppercase mb-1">Statut Paiement</p>
-                          {renderStatutPaiement(commande.statut)}
+                          {renderStatutPaiement()}
                       </div>
                   </div>
               </div>
@@ -334,15 +248,15 @@ export default function Bouclage() {
               {/* BOUTONS EN BAS À GAUCHE */}
               <div className="mt-auto pt-4 border-t border-slate-100 dark:border-slate-700 space-y-3">
                   <button 
-                      onClick={validerEtGarder}
-                      disabled={processing}
+                      onClick={() => boucler(true)}
+                      disabled={processing || !estPaye}
                       className="w-full py-4 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-white font-black rounded-xl transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/30"
                   >
                       <FiCheckCircle className="text-xl" />
                       Boucler l'agneau (Ajouter un autre)
                   </button>
                   <button 
-                      onClick={() => { setCommande(null); setSearchInput(""); setNumeroBoucle(""); }} 
+                      onClick={fermer} 
                       className="w-full py-4 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-600 dark:text-slate-300 font-bold rounded-xl transition-colors flex items-center justify-center gap-2"
                   >
                       <FiX /> Fermer le ticket sans valider
@@ -356,7 +270,7 @@ export default function Bouclage() {
               
               <div className="w-full text-center text-slate-500 mb-6">
                  Vous pouvez valider ce dossier directement. <br/>
-                 (Le numéro de boucle est désormais facultatif).
+                 Le numéro de boucle est facultatif.
               </div>
 
               {commande.numero_boucle && (
@@ -379,8 +293,8 @@ export default function Bouclage() {
               <PaveNumerique value={numeroBoucle} onChange={setNumeroBoucle} showFR={true} />
 
               <button 
-                  onClick={validerBouclage}
-                  disabled={processing}
+                  onClick={() => boucler(false)}
+                  disabled={processing || !estPaye}
                   className="mt-6 w-full py-5 bg-orange-500 hover:bg-orange-600 disabled:opacity-50 text-white rounded-2xl font-black text-xl shadow-xl shadow-orange-500/30 transition-all flex items-center justify-center gap-3 transform hover:-translate-y-1 active:scale-95"
               >
                   {processing ? <FiLoader className="animate-spin text-2xl"/> : <FiCheckCircle className="text-2xl"/>} 

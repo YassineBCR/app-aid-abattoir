@@ -1,244 +1,319 @@
-import { useEffect, useState } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import { FiAlertTriangle, FiDownload, FiPlus, FiSave, FiSearch, FiSettings, FiTag, FiTrash2, FiUser } from "react-icons/fi";
 import { useNotification } from "../contexts/NotificationContext";
-import { 
-  FiSettings, FiUser, FiSave, FiAlertTriangle, FiTrash2, FiSearch, FiRefreshCw, FiCheckCircle 
-} from "react-icons/fi";
+import { useSession } from "../contexts/SessionContext";
+import { logAction } from "../lib/journal";
+import { dateDuJour, enCentimes, euros, filtreRecherche, montant, telecharger } from "../lib/outils";
+import { exiger, rpc, supabase, toutCharger } from "../lib/supabase";
 
-// Rôles disponibles
-const ROLES = ["client", "vendeur", "admin_site", "admin_global"];
+const ROLES = { client: "Client", vendeur: "Vendeur", admin_site: "Admin du site", admin_global: "Admin global" };
+const CHAMP = "mt-1 w-full p-3 rounded-xl border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 dark:text-white font-medium";
+const BOUTON = "inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50";
 
-export default function AdminSettings() {
-  const { showNotification } = useNotification();
-  
-  // États Gestion Utilisateurs
-  const [users, setUsers] = useState([]);
-  const [loadingUsers, setLoadingUsers] = useState(false);
-  const [searchTerm, setSearchTerm] = useState("");
-  const [editingUser, setEditingUser] = useState(null); // ID de l'user en cours d'édition
-  const [selectedRole, setSelectedRole] = useState("");
+const TEXTES = [
+  ["titre_evenement", "Nom de l'événement", "Affiché sur l'accueil et imprimé sur les tickets"],
+  ["adresse", "Adresse"],
+  ["telephone", "Téléphone"],
+  ["email_contact", "Email de contact"],
+  ["horaires", "Horaires"],
+];
+const NOMBRES = [
+  ["duree_panier_minutes", "Durée du panier (minutes)", 5, 120],
+  ["max_places_client", "Agneaux par client, au maximum", 1, 100],
+  ["annees_experience", "Années d'expérience", 0, 100],
+];
+const LONGS = [["mentions_legales", "Mentions légales"], ["conditions_vente", "Conditions de vente"], ["confidentialite", "Confidentialité"]];
 
-  // États Zone Danger
-  const [isResetting, setIsResetting] = useState(false);
-  const [confirmText, setConfirmText] = useState("");
-
-  useEffect(() => {
-    fetchUsers();
-  }, []);
-
-  async function fetchUsers() {
-    setLoadingUsers(true);
-    try {
-      // On essaie de récupérer via la vue sécurisée (voir SQL) ou directement profiles
-      // Si la vue n'existe pas, on fallback sur profiles (mais il manquera peut-être l'email)
-      const { data, error } = await supabase.from("view_profiles_admin").select("*").order("created_at", { ascending: false }).limit(50);
-      
-      if (error) {
-         // Fallback si la vue SQL n'est pas créée
-         const { data: profiles, error: errProf } = await supabase.from("profiles").select("*").limit(50);
-         if (errProf) throw errProf;
-         setUsers(profiles);
-      } else {
-         setUsers(data);
-      }
-    } catch (err) {
-      console.error(err);
-      showNotification("Impossible de charger les utilisateurs (Vérifiez la vue SQL).", "error");
-    } finally {
-      setLoadingUsers(false);
-    }
-  }
-
-  async function handleUpdateRole(userId) {
-    if (!selectedRole) return;
-    try {
-      const { error } = await supabase
-        .from("profiles")
-        .update({ role: selectedRole })
-        .eq("id", userId);
-
-      if (error) throw error;
-      
-      showNotification("Rôle mis à jour avec succès !", "success");
-      setEditingUser(null);
-      fetchUsers(); // Rafraichir
-    } catch (err) {
-      showNotification("Erreur mise à jour : " + err.message, "error");
-    }
-  }
-
-  async function handleResetApp() {
-    if (confirmText !== "RESET-CONFIRM") {
-      return showNotification("Veuillez taper 'RESET-CONFIRM' pour valider.", "error");
-    }
-    
-    if (!window.confirm("ÊTES-VOUS SÛR À 100% ? CELA EFFACERA TOUTES LES COMMANDES ET PAIEMENTS.")) return;
-
-    setIsResetting(true);
-    try {
-      const { error } = await supabase.rpc("reset_application_data");
-      if (error) throw error;
-      
-      showNotification("Application réinitialisée à zéro.", "success");
-      setConfirmText("");
-    } catch (err) {
-      showNotification("Erreur Reset : " + err.message, "error");
-    } finally {
-      setIsResetting(false);
-    }
-  }
-
-  // Filtrage local
-  const filteredUsers = users.filter(u => 
-    (u.email || "").toLowerCase().includes(searchTerm.toLowerCase()) ||
-    u.id.includes(searchTerm)
-  );
-
+function Section({ titre, Icone, children }) {
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-900 p-4 md:p-8 safe-y safe-x animate-fade-in">
-      <div className="max-w-5xl mx-auto space-y-8">
-        
-        {/* En-tête */}
-        <div className="flex items-center gap-4 border-b border-slate-200 dark:border-slate-700 pb-6">
-          <div className="bg-slate-200 dark:bg-slate-800 p-3 rounded-2xl">
-            <FiSettings className="text-3xl text-slate-700 dark:text-slate-200" />
-          </div>
-          <div>
-            <h1 className="text-3xl font-black text-slate-900 dark:text-white">Paramètres Système</h1>
-            <p className="text-slate-500 dark:text-slate-400">Administration avancée et maintenance</p>
-          </div>
-        </div>
-
-        {/* SECTION 1 : GESTION DES RÔLES */}
-        <div className="bg-white dark:bg-slate-800 rounded-3xl shadow-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
-          <div className="p-6 bg-gradient-to-r from-indigo-600 to-purple-600 text-white flex justify-between items-center">
-            <h2 className="text-xl font-bold flex items-center gap-2"><FiUser /> Gestion des Utilisateurs</h2>
-            <button onClick={fetchUsers} className="p-2 hover:bg-white/20 rounded-lg transition-colors"><FiRefreshCw className={loadingUsers ? "animate-spin" : ""} /></button>
-          </div>
-          
-          <div className="p-6 space-y-6">
-            {/* Barre de recherche */}
-            <div className="relative">
-              <FiSearch className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input 
-                type="text" 
-                placeholder="Rechercher par email ou ID..." 
-                value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full pl-12 pr-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 outline-none focus:ring-2 focus:ring-indigo-500 dark:text-white"
-              />
-            </div>
-
-            {/* Liste Utilisateurs */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="text-slate-400 text-sm border-b border-slate-200 dark:border-slate-700">
-                    <th className="py-3 px-4">Utilisateur / Email</th>
-                    <th className="py-3 px-4">Rôle Actuel</th>
-                    <th className="py-3 px-4 text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-700">
-                  {filteredUsers.map(user => (
-                    <tr key={user.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/50 transition-colors">
-                      <td className="py-4 px-4">
-                        <div className="font-bold text-slate-800 dark:text-white">{user.email || "Email masqué"}</div>
-                        <div className="text-xs text-slate-400 font-mono">{user.id}</div>
-                      </td>
-                      <td className="py-4 px-4">
-                        {editingUser === user.id ? (
-                          <select 
-                            value={selectedRole} 
-                            onChange={(e) => setSelectedRole(e.target.value)}
-                            className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-white dark:bg-slate-900 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
-                          >
-                            <option value="" disabled>Choisir...</option>
-                            {ROLES.map(r => <option key={r} value={r}>{r}</option>)}
-                          </select>
-                        ) : (
-                          <span className={`inline-block px-2 py-1 rounded text-xs font-bold uppercase tracking-wider ${
-                            user.role === 'admin_global' ? 'bg-purple-100 text-purple-700' :
-                            user.role === 'vendeur' ? 'bg-blue-100 text-blue-700' :
-                            user.role === 'admin_site' ? 'bg-indigo-100 text-indigo-700' :
-                            'bg-slate-100 text-slate-500'
-                          }`}>
-                            {user.role}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-4 px-4 text-right">
-                        {editingUser === user.id ? (
-                          <div className="flex justify-end gap-2">
-                            <button onClick={() => setEditingUser(null)} className="px-3 py-1.5 text-sm text-slate-500 hover:text-slate-700">Annuler</button>
-                            <button onClick={() => handleUpdateRole(user.id)} className="px-3 py-1.5 text-sm bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 flex items-center gap-1"><FiSave /> Enregistrer</button>
-                          </div>
-                        ) : (
-                          <button 
-                            onClick={() => { setEditingUser(user.id); setSelectedRole(user.role); }}
-                            className="text-indigo-600 hover:text-indigo-800 text-sm font-semibold"
-                          >
-                            Modifier
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                  {filteredUsers.length === 0 && (
-                    <tr><td colSpan="3" className="py-8 text-center text-slate-400 italic">Aucun utilisateur trouvé.</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <p className="text-xs text-slate-400 flex items-center gap-1"><FiInfo /> Si les emails ne s'affichent pas, vérifiez que la vue SQL `view_profiles_admin` est bien créée.</p>
-          </div>
-        </div>
-
-        {/* SECTION 2 : ZONE DE DANGER */}
-        <div className="bg-white dark:bg-slate-800 rounded-3xl shadow-xl border border-red-200 dark:border-red-900/50 overflow-hidden">
-          <div className="p-6 bg-red-50 dark:bg-red-900/20 flex items-center gap-4 border-b border-red-100 dark:border-red-900/50">
-            <div className="bg-red-100 text-red-600 p-3 rounded-full animate-pulse"><FiAlertTriangle className="text-2xl" /></div>
-            <div>
-              <h2 className="text-xl font-bold text-red-700 dark:text-red-400">Zone de Danger</h2>
-              <p className="text-red-600/80 dark:text-red-400/80 text-sm">Actions irréversibles sur la base de données</p>
-            </div>
-          </div>
-          
-          <div className="p-8 space-y-6">
-            <div className="flex flex-col md:flex-row gap-6 items-start md:items-center justify-between">
-              <div className="space-y-2">
-                <h3 className="font-bold text-slate-800 dark:text-white text-lg">Réinitialiser l'Application</h3>
-                <p className="text-slate-500 text-sm max-w-lg">
-                  Cette action va <strong className="text-red-600">SUPPRIMER TOUTES</strong> les commandes, paiements, logs et notifications.
-                  <br/>Les comptes utilisateurs, les créneaux et la configuration des tarifs seront conservés.
-                </p>
-              </div>
-              
-              <div className="w-full md:w-auto bg-slate-50 dark:bg-slate-900 p-4 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
-                <label className="block text-xs font-bold text-slate-500 uppercase">Confirmation de sécurité</label>
-                <input 
-                  type="text" 
-                  placeholder="Tapez RESET-CONFIRM"
-                  value={confirmText}
-                  onChange={(e) => setConfirmText(e.target.value)}
-                  className="w-full px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-600 dark:bg-slate-800 text-sm font-mono focus:border-red-500 outline-none"
-                />
-                <button 
-                  onClick={handleResetApp}
-                  disabled={confirmText !== "RESET-CONFIRM" || isResetting}
-                  className="w-full py-3 bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-lg shadow-lg shadow-red-500/20 flex items-center justify-center gap-2 transition-all"
-                >
-                  {isResetting ? <FiRefreshCw className="animate-spin" /> : <FiTrash2 />}
-                  {isResetting ? "Réinitialisation..." : "TOUT EFFACER"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-      </div>
-    </div>
+    <section className="bg-white dark:bg-slate-800 rounded-3xl border border-slate-200 dark:border-slate-700 shadow-sm p-6 space-y-5">
+      <h2 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2"><Icone className="text-indigo-500" /> {titre}</h2>
+      {children}
+    </section>
   );
 }
 
-function FiInfo({className}) { return <svg stroke="currentColor" fill="none" strokeWidth="2" viewBox="0 0 24 24" strokeLinecap="round" strokeLinejoin="round" className={className} height="1em" width="1em" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>; }
+const Champ = ({ libelle, aide, children }) => (
+  <label className="block text-sm font-bold text-slate-700 dark:text-slate-300">
+    {libelle}
+    {children}
+    {aide && <span className="block mt-1 text-xs font-normal text-slate-500">{aide}</span>}
+  </label>
+);
+
+/** Date ISO vers la valeur d'un champ datetime-local, en heure locale. */
+const pourChampDate = (iso) => (iso ? new Date(iso).toLocaleString("sv-SE").slice(0, 16).replace(" ", "T") : "");
+
+function Reglages() {
+  const { showNotification } = useNotification();
+  const { parametres, rechargerParametres } = useSession();
+  const [formulaire, setFormulaire] = useState(() => ({ ...parametres, date_ouverture: pourChampDate(parametres.date_ouverture) }));
+  const [enCours, setEnCours] = useState(false);
+  const changer = (champ, valeur) => setFormulaire((f) => ({ ...f, [champ]: valeur }));
+
+  const enregistrer = async (e) => {
+    e.preventDefault();
+    const { modifie_le: _LE, modifie_par: _PAR, id: _ID, ...valeurs } = formulaire;
+    if (valeurs.ventes_ouvertes && !parametres.ventes_ouvertes
+      && !window.confirm("Ouvrir les réservations en ligne à tous les clients ?")) return;
+    for (const [champ] of NOMBRES) valeurs[champ] = Number(valeurs[champ]);
+    valeurs.date_ouverture = valeurs.date_ouverture ? new Date(valeurs.date_ouverture).toISOString() : null;
+    valeurs.date_choix_agneau ||= null;
+    setEnCours(true);
+    try {
+      await exiger(supabase.from("parametres").update(valeurs).eq("id", 1).select("id").single());
+      logAction("MODIFICATION", "PARAMETRES", { ventes_ouvertes: valeurs.ventes_ouvertes, date_ouverture: valeurs.date_ouverture });
+      await rechargerParametres();
+      showNotification("Réglages enregistrés.", "success");
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
+    } finally {
+      setEnCours(false);
+    }
+  };
+
+  return (
+    <Section titre="Réglages de la saison" Icone={FiSettings}>
+      <form onSubmit={enregistrer} className="space-y-5">
+        <label className={`flex items-center gap-3 p-4 rounded-2xl border-2 font-bold ${formulaire.ventes_ouvertes ? "border-emerald-300 bg-emerald-50 text-emerald-800" : "border-slate-200 bg-slate-50 text-slate-700"}`}>
+          <input type="checkbox" className="w-5 h-5" checked={formulaire.ventes_ouvertes} onChange={(e) => changer("ventes_ouvertes", e.target.checked)} />
+          Réservations en ligne {formulaire.ventes_ouvertes ? "ouvertes" : "fermées"}
+        </label>
+        <div className="grid md:grid-cols-2 gap-4">
+          <Champ libelle="Date d'ouverture annoncée" aide="Sert au compte à rebours. L'ouverture se fait avec la case ci-dessus.">
+            <input type="datetime-local" className={CHAMP} value={formulaire.date_ouverture} onChange={(e) => changer("date_ouverture", e.target.value)} />
+          </Champ>
+          <Champ libelle="Choix de l'agneau à partir du" aide="Repris dans le SMS de confirmation.">
+            <input type="date" className={CHAMP} value={formulaire.date_choix_agneau ?? ""} onChange={(e) => changer("date_choix_agneau", e.target.value)} />
+          </Champ>
+          {TEXTES.map(([champ, libelle, aide]) => (
+            <Champ key={champ} libelle={libelle} aide={aide}>
+              <input required className={CHAMP} value={formulaire[champ]} onChange={(e) => changer(champ, e.target.value)} />
+            </Champ>
+          ))}
+          {NOMBRES.map(([champ, libelle, min, max]) => (
+            <Champ key={champ} libelle={libelle}>
+              <input required type="number" min={min} max={max} className={CHAMP} value={formulaire[champ]} onChange={(e) => changer(champ, e.target.value)} />
+            </Champ>
+          ))}
+        </div>
+        <label className="flex items-center gap-3 font-bold text-slate-700 dark:text-slate-300">
+          <input type="checkbox" className="w-5 h-5" checked={formulaire.rappels_actifs} onChange={(e) => changer("rappels_actifs", e.target.checked)} />
+          Envoyer un SMS de rappel la veille du créneau
+        </label>
+        {LONGS.map(([champ, libelle]) => (
+          <Champ key={champ} libelle={libelle} aide="Texte publié tel quel sur le site.">
+            <textarea rows={5} className={CHAMP} value={formulaire[champ]} onChange={(e) => changer(champ, e.target.value)} />
+          </Champ>
+        ))}
+        <button type="submit" disabled={enCours} className={BOUTON}><FiSave /> {enCours ? "Enregistrement…" : "Enregistrer les réglages"}</button>
+      </form>
+    </Section>
+  );
+}
+
+function Tarifs() {
+  const { showNotification } = useNotification();
+  const [tarifs, setTarifs] = useState([]);
+
+  const charger = useCallback(() => exiger(supabase.from("tarifs").select("*").order("prix_cents"))
+    .then((liste) => setTarifs(liste.map((t) => ({ ...t, prix: montant(t.prix_cents), acompte: montant(t.acompte_cents) }))))
+    .catch(() => showNotification("Les tarifs n'ont pas pu être chargés.", "error")), [showNotification]);
+  useEffect(() => { charger(); }, [charger]);
+
+  const changer = (index, champ, valeur) => setTarifs((liste) => liste.map((t, i) => (i === index ? { ...t, [champ]: valeur } : t)));
+
+  const enregistrer = async (t) => {
+    const ligne = { categorie: t.categorie.trim().toUpperCase(), nom: t.nom.trim(), prix_cents: enCentimes(t.prix), acompte_cents: enCentimes(t.acompte) };
+    if (!ligne.categorie || !ligne.nom) return showNotification("La catégorie et le nom sont obligatoires.", "error");
+    if (!ligne.prix_cents || !ligne.acompte_cents || ligne.acompte_cents > ligne.prix_cents) return showNotification("L'acompte doit être compris entre 0 et le prix.", "error");
+    try {
+      const requete = t.nouveau ? supabase.from("tarifs").insert(ligne) : supabase.from("tarifs").update(ligne).eq("categorie", t.categorie);
+      await exiger(requete.select().single());
+      logAction("MODIFICATION", "TARIF", ligne);
+      showNotification(`Tarif ${ligne.categorie} enregistré. Les réservations déjà faites gardent leur prix.`, "success");
+      charger();
+    } catch (erreur) {
+      showNotification(erreur.code === "23505" ? "Cette catégorie existe déjà." : erreur.message, "error");
+    }
+  };
+
+  const supprimer = async (t) => {
+    if (t.nouveau) return setTarifs((liste) => liste.filter((autre) => autre !== t));
+    if (!window.confirm(`Supprimer la catégorie ${t.categorie} ?`)) return;
+    try {
+      await exiger(supabase.from("tarifs").delete().eq("categorie", t.categorie));
+      logAction("SUPPRESSION", "TARIF", { categorie: t.categorie });
+      charger();
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
+    }
+  };
+
+  return (
+    <Section titre="Tarifs" Icone={FiTag}>
+      {tarifs.map((t, i) => (
+        <form key={t.nouveau ? `nouveau-${i}` : t.categorie} onSubmit={(e) => { e.preventDefault(); enregistrer(t); }} className="grid grid-cols-2 md:grid-cols-[6rem_1fr_8rem_8rem_auto] gap-3 items-end">
+          <Champ libelle="Catégorie"><input required maxLength={5} disabled={!t.nouveau} className={`${CHAMP} disabled:opacity-60`} value={t.categorie} onChange={(e) => changer(i, "categorie", e.target.value)} /></Champ>
+          <Champ libelle="Nom"><input required className={CHAMP} value={t.nom} onChange={(e) => changer(i, "nom", e.target.value)} /></Champ>
+          <Champ libelle="Prix (€)"><input required inputMode="decimal" className={CHAMP} value={t.prix} onChange={(e) => changer(i, "prix", e.target.value)} /></Champ>
+          <Champ libelle="Acompte (€)"><input required inputMode="decimal" className={CHAMP} value={t.acompte} onChange={(e) => changer(i, "acompte", e.target.value)} /></Champ>
+          <div className="flex gap-2">
+            <button type="submit" aria-label={`Enregistrer le tarif ${t.categorie}`} className={BOUTON}><FiSave /></button>
+            <button type="button" aria-label={`Supprimer le tarif ${t.categorie}`} onClick={() => supprimer(t)} className="px-4 rounded-xl text-red-600 bg-red-50 hover:bg-red-100"><FiTrash2 /></button>
+          </div>
+        </form>
+      ))}
+      <button onClick={() => setTarifs((liste) => [...liste, { nouveau: true, categorie: "", nom: "", prix: "", acompte: "100.00" }])} className="flex items-center gap-2 font-bold text-indigo-600"><FiPlus /> Ajouter une catégorie</button>
+    </Section>
+  );
+}
+
+/** Paiements Stripe reçus sans place à attribuer : à rembourser ou à réattribuer à la main. */
+function PaiementsAVerifier() {
+  const [paiements, setPaiements] = useState([]);
+  useEffect(() => {
+    exiger(supabase.from("paiements_stripe").select("*").eq("statut", "a_verifier").order("paye_le", { ascending: false })).then(setPaiements).catch(() => {});
+  }, []);
+  if (paiements.length === 0) return null;
+  return (
+    <Section titre="Paiements en ligne à vérifier" Icone={FiAlertTriangle}>
+      <p className="text-sm text-slate-500">Ces clients ont payé, mais leur place n'était plus disponible. Remboursez-les depuis Stripe, ou enregistrez une nouvelle réservation.</p>
+      <ul className="divide-y divide-slate-100 dark:divide-slate-700 text-sm">
+        {paiements.map((p) => (
+          <li key={p.session_id} className="py-3 flex flex-wrap justify-between gap-2">
+            <span className="font-bold">{euros(p.montant_cents)} le {new Date(p.paye_le).toLocaleString("fr-FR")}</span>
+            <code className="text-xs break-all">{p.payment_intent}</code>
+          </li>
+        ))}
+      </ul>
+    </Section>
+  );
+}
+
+function Utilisateurs() {
+  const { showNotification } = useNotification();
+  const { utilisateur } = useSession();
+  const [recherche, setRecherche] = useState("");
+  const [comptes, setComptes] = useState([]);
+
+  const charger = useCallback(async () => {
+    let requete = supabase.from("profiles").select("*");
+    // Sans recherche, on montre l'équipe : ce sont les comptes que l'on vient gérer
+    if (recherche.trim()) requete = requete.or(filtreRecherche(recherche, ["email"]));
+    else requete = requete.neq("role", "client");
+    try {
+      setComptes(await exiger(requete.order("email").limit(50)));
+    } catch {
+      showNotification("Les comptes n'ont pas pu être chargés.", "error");
+    }
+  }, [recherche, showNotification]);
+
+  useEffect(() => {
+    const attente = setTimeout(charger, 300);
+    return () => clearTimeout(attente);
+  }, [charger]);
+
+  const changerRole = async (compte, role) => {
+    const avertissement = compte.id === utilisateur.id ? " C'est votre propre compte." : "";
+    if (!window.confirm(`Donner le rôle « ${ROLES[role]} » à ${compte.email} ?${avertissement}`)) return;
+    try {
+      await rpc("changer_role", { p_user_id: compte.id, p_role: role });
+      showNotification("Rôle modifié.", "success");
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
+    }
+    charger();
+  };
+
+  return (
+    <Section titre="Équipe et comptes" Icone={FiUser}>
+      <div className="relative">
+        <FiSearch className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
+        <input type="search" aria-label="Chercher un compte" placeholder="Chercher un compte par email" value={recherche} onChange={(e) => setRecherche(e.target.value)} className={`${CHAMP} mt-0 pl-11`} />
+      </div>
+      <ul className="divide-y divide-slate-100 dark:divide-slate-700">
+        {comptes.map((c) => (
+          <li key={c.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
+            <span className="font-medium text-slate-800 dark:text-slate-200 break-all">{c.email ?? c.id}</span>
+            <select aria-label={`Rôle de ${c.email}`} value={c.role} onChange={(e) => changerRole(c, e.target.value)} className="p-2 rounded-lg border-2 border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-bold">
+              {Object.entries(ROLES).map(([valeur, libelle]) => <option key={valeur} value={valeur}>{libelle}</option>)}
+            </select>
+          </li>
+        ))}
+        {comptes.length === 0 && <li className="py-6 text-center text-slate-500">Aucun compte trouvé.</li>}
+      </ul>
+    </Section>
+  );
+}
+
+const TABLES_SAISON = ["commandes", "comptabilite", "caisses_vendeurs", "comptages_caisse", "paiements_stripe", "creneaux_horaires", "jours_fete", "tarifs"];
+
+function FinDeSaison() {
+  const { showNotification } = useNotification();
+  const [sauvegarde, setSauvegarde] = useState(false);
+  const [confirmation, setConfirmation] = useState("");
+  const [enCours, setEnCours] = useState(false);
+
+  const telechargerSaison = async () => {
+    setEnCours(true);
+    try {
+      const cles = { paiements_stripe: "session_id", jours_fete: "numero", tarifs: "categorie" };
+      const contenus = await Promise.all(TABLES_SAISON.map((table) => toutCharger(() => supabase.from(table).select("*").order(cles[table] ?? "id"))));
+      const donnees = Object.fromEntries(TABLES_SAISON.map((table, i) => [table, contenus[i]]));
+      telecharger(`saison_${dateDuJour()}.json`, new Blob([JSON.stringify(donnees, null, 2)], { type: "application/json" }));
+      logAction("EXPORT", "SYSTEME", { action: "Sauvegarde de la saison", commandes: donnees.commandes.length });
+      setSauvegarde(true);
+    } catch {
+      showNotification("La sauvegarde a échoué. Rien n'a été effacé.", "error");
+    } finally {
+      setEnCours(false);
+    }
+  };
+
+  const effacer = async (e) => {
+    e.preventDefault();
+    if (!window.confirm("Dernière vérification : effacer toutes les réservations et tous les paiements de la saison ?")) return;
+    setEnCours(true);
+    try {
+      await rpc("reset_application_data", { p_confirmation: confirmation });
+      showNotification("La saison est remise à zéro.", "success");
+      setConfirmation("");
+      setSauvegarde(false);
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
+    } finally {
+      setEnCours(false);
+    }
+  };
+
+  return (
+    <Section titre="Fin de saison" Icone={FiAlertTriangle}>
+      <p className="text-sm text-slate-600 dark:text-slate-300">
+        La remise à zéro efface définitivement les tickets, les réservations, les paiements et les caisses. Les comptes, les créneaux, les tarifs et le journal sont conservés.
+        Gardez la sauvegarde en lieu sûr : elle contient les coordonnées des clients et votre comptabilité, à conserver selon vos obligations.
+      </p>
+      <button onClick={telechargerSaison} disabled={enCours} className={BOUTON}><FiDownload /> 1. Télécharger la sauvegarde</button>
+      <form onSubmit={effacer} className="space-y-3">
+        <Champ libelle="2. Tapez RESET-CONFIRM pour tout effacer">
+          <input disabled={!sauvegarde} className={`${CHAMP} disabled:opacity-50`} value={confirmation} onChange={(e) => setConfirmation(e.target.value)} />
+        </Champ>
+        <button type="submit" disabled={!sauvegarde || enCours || confirmation !== "RESET-CONFIRM"} className={`${BOUTON} bg-red-600 hover:bg-red-700`}><FiTrash2 /> Effacer la saison</button>
+      </form>
+    </Section>
+  );
+}
+
+export default function AdminSettings() {
+  const { parametres } = useSession();
+  return (
+    <div className="max-w-4xl mx-auto space-y-6 pb-20">
+      <h1 className="text-3xl font-black text-slate-800 dark:text-white">Paramètres</h1>
+      <PaiementsAVerifier />
+      {parametres && <Reglages />}
+      <Tarifs />
+      <Utilisateurs />
+      <FinDeSaison />
+    </div>
+  );
+}

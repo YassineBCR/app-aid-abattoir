@@ -20,6 +20,9 @@ export function nomDuJour(jours, date) {
   return date ? formatJour(date, { day: "2-digit", month: "2-digit", year: "numeric" }) : "Sans créneau";
 }
 
+/** Date locale au format "2027-05-17", pour les champs date et les comparaisons par jour. */
+export const dateDuJour = (instant = Date.now()) => new Date(instant).toLocaleDateString("sv-SE");
+
 export const heure = (h) => h?.slice(0, 5) ?? "";
 export const nomDuCreneau = (jours, creneau) =>
   creneau ? `${nomDuJour(jours, creneau.date)} à ${heure(creneau.heure_debut)}` : "Sans créneau";

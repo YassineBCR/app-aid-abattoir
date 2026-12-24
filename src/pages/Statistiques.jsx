@@ -1,26 +1,16 @@
-import { useState, useEffect } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import { supabase, toutCharger } from "../lib/supabase";
+import { useNotification } from "../contexts/NotificationContext";
+import { statutMetier } from "../lib/outils";
 import { 
   FiPieChart, FiShoppingBag, FiDollarSign, 
   FiCheckCircle, FiTag, FiAlertCircle, FiCreditCard, FiAlertTriangle, FiClock, FiRefreshCw
 } from "react-icons/fi";
 
-// ─── Même logique que Tableau.jsx ──────────────────────────────────────────
-function getStatutMetier(cmd) {
-  if (cmd.statut === "annule" || cmd.statut === "annulee") return "annule";
-  if (cmd.statut === "bouclee") return "bouclee";
-  const dejaPaye = (Number(cmd.montant_paye_cents) || 0) / 100;
-  const total    = (Number(cmd.montant_total_cents) || 0) / 100;
-  const reste    = Math.max(0, total - dejaPaye);
-  if (reste <= 0.05 && dejaPaye > 0) return "paye";
-  if (dejaPaye > 0)                  return "reserve";
-  return "attente";
-}
-
 export default function Statistiques() {
+  const { showNotification } = useNotification();
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState({
-    totalCommandes:  0,
     totalActifs:     0,
     nonBoucles:      0,
     statusCounts: { attente: 0, reserve: 0, paye: 0, bouclee: 0, annule: 0 },
@@ -30,108 +20,40 @@ export default function Statistiques() {
     categorieCounts: {}
   });
 
-  useEffect(() => { fetchStats(); }, []);
-
-  const fetchStats = async () => {
+  const fetchStats = useCallback(async () => {
     try {
-      setLoading(true);
-
-      // ── 1. Toutes les commandes actives ────────────────────────────────
-      let toutesLesCommandes = [];
-      let from = 0, hasMore = true;
-      while (hasMore) {
-        const { data: batch, error } = await supabase
-          .from('commandes')
-          .select('*')
-          .neq('statut', 'brouillon')
-          .neq('statut', 'en_attente')
-          .neq('statut', 'disponible')
-          .range(from, from + 999);
-        if (error) throw error;
-        if (batch && batch.length > 0) {
-          toutesLesCommandes.push(...batch);
-          from += 1000;
-        } else hasMore = false;
+      const [commandes, paiements] = await Promise.all([
+        toutCharger(() => supabase.from("commandes").select("id, statut, categorie, montant_total_cents, expire_le").not("statut", "in", "(disponible,brouillon)").order("id")),
+        toutCharger(() => supabase.from("comptabilite").select("montant_cents, moyen_paiement").in("type_mouvement", ["encaissement", "annulation"]).order("id")),
+      ]);
+      const statusCounts = { attente: 0, reserve: 0, paye: 0, bouclee: 0, annule: 0 };
+      const categorieCounts = {};
+      let caTheorique = 0;
+      for (const cmd of commandes) {
+        // Un panier en cours de paiement en ligne n'est pas encore une commande
+        if (cmd.statut === "en_attente" && cmd.expire_le) continue;
+        const statut = statutMetier(cmd);
+        statusCounts[statut]++;
+        if (statut === "annule") continue;
+        caTheorique += cmd.montant_total_cents / 100;
+        if (cmd.categorie) categorieCounts[cmd.categorie] = (categorieCounts[cmd.categorie] || 0) + 1;
       }
-
-      // ── 2. Paiements NET depuis la table comptabilite ──────────────────
-      // On prend encaissements ET annulations pour calculer le net par moyen
-      let tousLesPaiements = [];
-      from = 0; hasMore = true;
-      while (hasMore) {
-        const { data: batch, error } = await supabase
-          .from('comptabilite')
-          .select('montant_cents, moyen_paiement, type_mouvement')
-          .in('type_mouvement', ['encaissement', 'annulation'])
-          .range(from, from + 999);
-        if (error) throw error;
-        if (batch && batch.length > 0) {
-          tousLesPaiements.push(...batch);
-          from += 1000;
-        } else hasMore = false;
-      }
-
-      // ── 3. Calculs ─────────────────────────────────────────────────────
-      let caTheoriqueCents = 0;
-      let caEncaisseCents  = 0;
-      let sCounts = { attente: 0, reserve: 0, paye: 0, bouclee: 0, annule: 0 };
-      let mCounts = { especes: 0, cb: 0, stripe: 0 };
-      let cCounts = {};
-      let totalNonBoucles = 0;
-
-      toutesLesCommandes.forEach(cmd => {
-        const statut = getStatutMetier(cmd);
-        sCounts[statut] = (sCounts[statut] || 0) + 1;
-
-        if (statut !== 'annule') {
-          caTheoriqueCents += (Number(cmd.montant_total_cents) || 0);
-        }
-
-        // Clamp à 0 : montant_paye_cents peut être négatif en cas de bug d'annulation multiple
-        const payeCents = Math.max(0, Number(cmd.montant_paye_cents ?? cmd.acompte_cents ?? 0));
-        caEncaisseCents += payeCents;
-
-        if (cmd.categorie && statut !== 'annule') {
-          cCounts[cmd.categorie] = (cCounts[cmd.categorie] || 0) + 1;
-        }
-
-        if (!cmd.numero_boucle && statut !== 'annule') {
-          totalNonBoucles++;
-        }
-      });
-
-      // ── Moyens de paiement depuis comptabilite ──
-      tousLesPaiements.forEach(p => {
-        const montantEuros = (Number(p.montant_cents) || 0) / 100;
-        const moyen = String(p.moyen_paiement || '').toLowerCase().trim();
-        if (moyen === 'especes') {
-          mCounts.especes += montantEuros;
-        } else if (moyen === 'cb') {
-          mCounts.cb += montantEuros;
-        } else if (moyen === 'stripe_web' || moyen === 'stripe_guichet') {
-          mCounts.stripe += montantEuros;
-        }
-      });
-
-      const totalActifs = sCounts.attente + sCounts.reserve + sCounts.paye + sCounts.bouclee;
-
+      const methodCounts = { especes: 0, cb: 0, stripe: 0 };
+      for (const p of paiements) methodCounts[p.moyen_paiement.startsWith("stripe") ? "stripe" : p.moyen_paiement] += p.montant_cents / 100;
+      const totalActifs = statusCounts.attente + statusCounts.reserve + statusCounts.paye + statusCounts.bouclee;
       setStats({
-        totalCommandes:  toutesLesCommandes.length,
-        totalActifs,
-        nonBoucles:      totalNonBoucles,
-        caTheorique:     caTheoriqueCents / 100,
-        caEncaisse:      caEncaisseCents  / 100,
-        statusCounts:    sCounts,
-        methodCounts:    mCounts,
-        categorieCounts: cCounts,
+        totalActifs, nonBoucles: totalActifs - statusCounts.bouclee, statusCounts, caTheorique,
+        caEncaisse: methodCounts.especes + methodCounts.cb + methodCounts.stripe, methodCounts, categorieCounts,
       });
-
-    } catch (err) {
-      console.error("Erreur lors du calcul des statistiques :", err);
+    } catch {
+      showNotification("Les statistiques n'ont pas pu être calculées.", "error");
     } finally {
       setLoading(false);
     }
-  };
+  }, [showNotification]);
+
+   
+  useEffect(() => { fetchStats(); }, [fetchStats]);
 
   if (loading) {
     return (
@@ -159,7 +81,7 @@ export default function Statistiques() {
             </div>
             Statistiques & Suivi
           </h2>
-          <p className="text-slate-500 text-sm mt-2 ml-1 font-medium">Calculé en temps réel — paiements lus depuis la table <code className="bg-slate-100 dark:bg-slate-700 px-1 rounded text-xs font-mono">comptabilite</code>.</p>
+          <p className="text-slate-500 text-sm mt-2 ml-1 font-medium">Réservations et encaissements de la saison.</p>
         </div>
         <button
           onClick={fetchStats}
@@ -224,9 +146,9 @@ export default function Statistiques() {
           <div className="absolute right-0 top-0 w-32 h-32 bg-white/20 rounded-full blur-2xl -mr-10 -mt-10"></div>
           <div className="flex justify-between items-start relative z-10">
             <div>
-              <p className="text-sm font-bold text-emerald-200 uppercase">Agneaux Bouclés (Prêts)</p>
+              <p className="text-sm font-bold text-emerald-200 uppercase">Agneaux bouclés</p>
               <h3 className="text-5xl font-black text-white mt-2">{s.bouclee}</h3>
-              <p className="text-xs font-bold text-emerald-200 mt-2">Bêtes prêtes pour les clients</p>
+              <p className="text-xs font-bold text-emerald-200 mt-2">Boucle posée</p>
             </div>
             <div className="w-14 h-14 rounded-2xl bg-white/20 text-white flex items-center justify-center text-2xl"><FiTag /></div>
           </div>
@@ -243,7 +165,7 @@ export default function Statistiques() {
             <div>
               <p className="text-sm font-bold text-slate-400 uppercase">Agneaux NON Bouclés</p>
               <h3 className="text-5xl font-black text-red-500 mt-2">{nonBoucles}</h3>
-              <p className="text-xs font-bold text-slate-400 mt-2">Bêtes à identifier en urgence</p>
+              <p className="text-xs font-bold text-slate-400 mt-2">Boucle encore à poser</p>
             </div>
             <div className="w-14 h-14 rounded-2xl bg-white/10 text-red-400 flex items-center justify-center text-2xl"><FiAlertTriangle /></div>
           </div>

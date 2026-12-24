@@ -1,5 +1,9 @@
-import { useEffect, useState } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useState } from "react";
+import { exiger, supabase } from "../lib/supabase";
+import { useNotification } from "../contexts/NotificationContext";
+import { filtreRecherche } from "../lib/outils";
+
+const PAGE = 100;
 import { 
   FiActivity, FiSearch, FiClock, FiUser, FiDatabase, FiPlusCircle, 
   FiEdit3, FiTrash2, FiDownload, FiInfo, FiLayers, FiX
@@ -12,49 +16,30 @@ export default function AdminLogs() {
   const [filterType, setFilterType] = useState("ALL");
   const [selectedLog, setSelectedLog] = useState(null);
 
-  useEffect(() => {
-    fetchLogs();
+  const [resteEncore, setResteEncore] = useState(false);
+  const { showNotification } = useNotification();
 
-    // Écoute en temps réel des nouveaux logs
-    const sub = supabase.channel('realtime_logs')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'action_logs' }, (payload) => {
-        setLogs((current) => [payload.new, ...current]);
-      })
-      .subscribe();
-
-    return () => { supabase.removeChannel(sub); };
-  }, []);
-
-  async function fetchLogs() {
-    setLoading(true);
+  const charger = useCallback(async (depart = 0) => {
+    let requete = supabase.from("action_logs").select("*");
+    if (filterType !== "ALL") requete = requete.eq("entity_type", filterType);
+    const texte = searchTerm.trim();
+    if (/^#?\d{1,6}$/.test(texte)) requete = requete.eq("details->>ticket", texte.replace("#", ""));
+    else if (texte) requete = requete.or(filtreRecherche(texte, ["user_email", "action_type", "entity_type"]));
     try {
-      const { data, error } = await supabase
-        .from("action_logs")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(500); // On limite aux 500 derniers pour la performance
-
-      if (error) throw error;
-      setLogs(data || []);
-    } catch (err) {
-      console.error("Erreur chargement logs:", err);
+      const page = await exiger(requete.order("created_at", { ascending: false }).order("id").range(depart, depart + PAGE));
+      setResteEncore(page.length > PAGE);
+      setLogs((actuels) => [...(depart ? actuels : []), ...page.slice(0, PAGE)]);
+    } catch {
+      showNotification("Le journal n'a pas pu être chargé.", "error");
     } finally {
       setLoading(false);
     }
-  }
+  }, [filterType, searchTerm, showNotification]);
 
-  // --- FILTRES ---
-  const filteredLogs = logs.filter(log => {
-    const matchSearch = 
-      log.user_email.toLowerCase().includes(searchTerm.toLowerCase()) || 
-      log.action_type.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      log.entity_type.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      JSON.stringify(log.details).toLowerCase().includes(searchTerm.toLowerCase());
-    
-    const matchType = filterType === "ALL" || log.entity_type === filterType;
-
-    return matchSearch && matchType;
-  });
+  useEffect(() => {
+    const attente = setTimeout(charger, 300);
+    return () => clearTimeout(attente);
+  }, [charger]);
 
   // --- DESIGN DES BADGES ---
   const getActionStyle = (action) => {
@@ -75,14 +60,14 @@ export default function AdminLogs() {
         <div>
           <h2 className="text-3xl font-extrabold text-slate-800 dark:text-white flex items-center gap-3">
             <div className="p-3 bg-slate-700 rounded-2xl text-white shadow-lg shadow-slate-500/30"><FiActivity className="text-2xl" /></div>
-            Traçabilité & Sécurité
+            Journal des actions
           </h2>
           <p className="text-slate-500 text-sm mt-2 ml-1 font-medium">Historique complet des actions effectuées par les utilisateurs sur le système.</p>
         </div>
         
         <div className="flex flex-wrap items-center gap-3 w-full xl:w-auto">
           <div className="bg-white dark:bg-slate-800 p-1.5 rounded-2xl flex items-center shadow-sm border border-slate-200 dark:border-slate-700">
-            {['ALL', 'COMMANDE', 'CAISSE', 'STOCK', 'SYSTEME'].map(type => (
+            {['ALL', 'COMMANDE', 'BOUCLAGE', 'JOUR_J', 'CAISSE', 'STOCK', 'CRENEAU', 'ROLE', 'STRIPE', 'SYSTEME'].map(type => (
                 <button 
                     key={type} onClick={() => setFilterType(type)}
                     className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${filterType === type ? 'bg-slate-800 text-white shadow-md' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}
@@ -95,7 +80,7 @@ export default function AdminLogs() {
           <div className="relative flex-1 sm:w-64 group">
             <FiSearch className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 group-focus-within:text-slate-800 transition-colors text-lg" />
             <input 
-                type="text" placeholder="Rechercher (email, action, ticket...)" 
+                type="text" placeholder="Rechercher (email, action, n° de ticket)" 
                 value={searchTerm} onChange={e => setSearchTerm(e.target.value)} 
                 className="w-full pl-12 pr-4 py-3 border border-slate-200 rounded-2xl dark:bg-slate-800 dark:border-slate-700 outline-none focus:border-slate-500 focus:ring-4 focus:ring-slate-500/10 transition-all text-sm font-medium dark:text-white" 
             />
@@ -118,11 +103,11 @@ export default function AdminLogs() {
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/50">
               {loading ? (
-                <tr><td colSpan="5" className="p-12 text-center text-slate-400 font-bold animate-pulse">Scan des registres en cours...</td></tr>
-              ) : filteredLogs.length === 0 ? (
-                <tr><td colSpan="5" className="p-12 text-center text-slate-400">Aucun log trouvé pour cette recherche.</td></tr>
+                <tr><td colSpan="5" className="p-12 text-center text-slate-400 font-bold animate-pulse">Chargement…</td></tr>
+              ) : logs.length === 0 ? (
+                <tr><td colSpan="5" className="p-12 text-center text-slate-400">Aucune action trouvée.</td></tr>
               ) : (
-                filteredLogs.map(log => {
+                logs.map(log => {
                   const style = getActionStyle(log.action_type);
 
                   return (
@@ -137,7 +122,7 @@ export default function AdminLogs() {
                       </td>
                       <td className="p-5">
                         <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-medium">
-                            <FiUser className="text-slate-400"/> {log.user_email}
+                            <FiUser className="text-slate-400"/> {log.user_email ?? "Système"}
                         </span>
                       </td>
                       <td className="p-5">
@@ -161,6 +146,10 @@ export default function AdminLogs() {
           </table>
         </div>
       </div>
+
+      {resteEncore && (
+        <button onClick={() => charger(logs.length)} className="block mx-auto px-6 py-3 rounded-xl font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700">Voir plus</button>
+      )}
 
       {/* ================= MODAL DE DETAILS DU LOG ================= */}
       {selectedLog && (
@@ -187,7 +176,7 @@ export default function AdminLogs() {
                           </div>
                           <div className="bg-slate-50 dark:bg-slate-900/50 p-4 rounded-2xl border border-slate-100 dark:border-slate-700">
                               <p className="text-xs font-bold text-slate-400 uppercase mb-1">Utilisateur</p>
-                              <p className="font-bold text-slate-800 dark:text-white flex items-center gap-2"><FiUser className="text-slate-400"/>{selectedLog.user_email}</p>
+                              <p className="font-bold text-slate-800 dark:text-white flex items-center gap-2"><FiUser className="text-slate-400"/>{selectedLog.user_email ?? "Système"}</p>
                           </div>
                       </div>
 
@@ -204,7 +193,7 @@ export default function AdminLogs() {
                       </div>
 
                       <div>
-                          <p className="text-xs font-bold text-slate-400 uppercase mb-2">Payload (Données JSON transmises)</p>
+                          <p className="text-xs font-bold text-slate-400 uppercase mb-2">Détails enregistrés</p>
                           <div className="bg-slate-900 p-4 rounded-2xl overflow-x-auto shadow-inner border border-slate-800">
                               <pre className="text-emerald-400 text-sm font-mono whitespace-pre-wrap">
                                   {JSON.stringify(selectedLog.details, null, 2)}
