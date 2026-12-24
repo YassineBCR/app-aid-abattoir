@@ -1,71 +1,59 @@
-import { supabase } from './supabase';
+import { supabase } from "./supabase";
 
-// Clé publique VAPID (safe à exposer côté client)
-const VAPID_PUBLIC_KEY = 'BBPq9PRLW4fjm42LGzAWENRErKM93ayEXbgRn-3cLqzOLFuO-jXSe-8rVn1_FzompAV74FpDgkHqXCw1-IIrWRA';
+// Sans clé publique VAPID, les notifications push sont simplement désactivées
+const CLE_PUBLIQUE = import.meta.env.VITE_VAPID_PUBLIC_KEY;
 
-function urlBase64ToUint8Array(base64String) {
-  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-  const base64  = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
-  const raw     = window.atob(base64);
-  return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+function enOctets(base64) {
+  const complet = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  const binaire = window.atob(complet.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(binaire, (c) => c.charCodeAt(0));
 }
 
-// Enregistre l'appareil pour recevoir des push, sauvegarde l'abonnement en DB
-export async function registerPushSubscription() {
-  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+const memeCle = (abonnement, cle) => {
+  const actuelle = abonnement.options.applicationServerKey;
+  return actuelle && new Uint8Array(actuelle).every((octet, i) => octet === cle[i]);
+};
 
+/** Abonne cet appareil aux notifications de l'équipe. */
+export async function registerPushSubscription(utilisateurId) {
+  if (!CLE_PUBLIQUE || !("serviceWorker" in navigator) || !("PushManager" in window)) return;
   try {
-    const permission = await Notification.requestPermission();
-    if (permission !== 'granted') return null;
-
-    const reg = await navigator.serviceWorker.ready;
-
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
-      });
+    if ((await Notification.requestPermission()) !== "granted") return;
+    const { pushManager } = await navigator.serviceWorker.ready;
+    const cle = enOctets(CLE_PUBLIQUE);
+    let abonnement = await pushManager.getSubscription();
+    if (abonnement && !memeCle(abonnement, cle)) {
+      await abonnement.unsubscribe();
+      abonnement = null;
     }
-
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) return null;
-
-    const subJson = sub.toJSON();
-    await supabase.from('push_subscriptions').upsert(
-      { user_id: user.id, endpoint: subJson.endpoint, subscription: subJson },
-      { onConflict: 'endpoint' }
-    );
-
-    return sub;
-  } catch (err) {
-    console.warn('Push registration failed:', err);
-    return null;
+    abonnement ??= await pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: cle });
+    const donnees = abonnement.toJSON();
+    const { error } = await supabase.from("push_subscriptions")
+      .upsert({ user_id: utilisateurId, endpoint: donnees.endpoint, subscription: donnees }, { onConflict: "endpoint" });
+    if (error) throw error;
+  } catch (erreur) {
+    console.warn("Notifications push indisponibles :", erreur.message);
   }
 }
 
-// Supprime l'abonnement push de l'appareil courant
+/** Retire l'abonnement de cet appareil, à la déconnexion. */
 export async function unregisterPushSubscription() {
-  if (!('serviceWorker' in navigator)) return;
+  if (!CLE_PUBLIQUE || !("serviceWorker" in navigator)) return;
   try {
-    const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
-    if (!sub) return;
-    const endpoint = sub.toJSON().endpoint;
-    await sub.unsubscribe();
-    await supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
-  } catch (err) {
-    console.warn('Push unregister failed:', err);
+    const inscription = await navigator.serviceWorker.getRegistration();
+    const abonnement = await inscription?.pushManager.getSubscription();
+    if (!abonnement) return;
+    await supabase.from("push_subscriptions").delete().eq("endpoint", abonnement.endpoint);
+    await abonnement.unsubscribe();
+  } catch (erreur) {
+    console.warn("Désabonnement push impossible :", erreur.message);
   }
 }
 
-// Envoie une notification push à un ou plusieurs utilisateurs via l'Edge Function
-export async function sendPushToUser({ userId, userIds, title, body, url = '/', tag }) {
-  try {
-    await supabase.functions.invoke('send-push', {
-      body: { user_id: userId, user_ids: userIds, title, body, url, tag },
-    });
-  } catch (err) {
-    console.warn('sendPushToUser failed:', err);
-  }
+export async function sendPushToUser({ userId, userIds, title, body, url = "/dashboard", tag }) {
+  if (!CLE_PUBLIQUE) return;
+  const { error } = await supabase.functions.invoke("send-push", {
+    body: { user_ids: userIds ?? [userId], title, body, url, tag },
+  });
+  if (error) console.warn("Notification push non envoyée :", error.message);
 }

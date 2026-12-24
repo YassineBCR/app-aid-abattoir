@@ -1,12 +1,9 @@
-import { useEffect, useState, useRef } from "react";
-import { useNavigate } from "react-router-dom";
-import { useDarkMode } from "../contexts/DarkModeContext";
-import { supabase } from "../lib/supabase"; 
-import { 
-  FiSun, FiMoon, FiPlay, FiX, FiArrowRight, FiCheck, 
-  FiLogIn, FiLogOut, FiUser, FiChevronDown, FiSettings, FiGrid, FiCalendar, FiClock,
-  FiHeart, FiShield
-} from "react-icons/fi";
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { FiArrowRight, FiCheck, FiClock, FiHeart, FiPlay, FiShield, FiX } from "react-icons/fi";
+import BarrePublique from "../components/BarrePublique";
+import PiedDePage from "../components/PiedDePage";
+import { useSession } from "../contexts/SessionContext";
 import { 
   FaStarAndCrescent, 
   FaHandsPraying, 
@@ -19,18 +16,18 @@ import {
 } from "react-icons/fa6";
 
 // --- IMPORT DES IMAGES (Mettez vos images dans src/assets/) ---
-import img1 from "../assets/1.jpeg";
-import img2 from "../assets/2.png";
-import img3 from "../assets/3.jpeg";
-import img4 from "../assets/4.png";
-import img5 from "../assets/5.jpeg";
-import img6 from "../assets/6.jpeg"; 
+import img1 from "../assets/1.webp";
+import img2 from "../assets/2.webp";
+import img3 from "../assets/3.webp";
+import img4 from "../assets/4.webp";
+import img5 from "../assets/5.webp";
+import img6 from "../assets/6.webp"; 
 
 /* --- CONFIGURATION DU CARROUSEL (IMAGES + FAITS) --- */
 const carouselData = [
   {
     image: img1,
-    top: { icon: FaCalendarCheck, title: "10 Ans", sub: "D'expérience", color: "bg-blue-500" },
+    top: { icon: FaCalendarCheck, title: null, sub: "D'expérience", color: "bg-blue-500" },
     bottom: { icon: FaCertificate, title: "Premium", sub: "Service Qualité", color: "bg-orange-500" }
   },
   {
@@ -56,7 +53,6 @@ const carouselData = [
 ];
 
 /* --- CONFIGURATION GALERIE SIMPLE (POUR LA LOGIQUE INTERNE) --- */
-const galleryImages = [img1, img2, img3, img4, img5];
 
 /* --- STYLE CSS PERSONNALISÉ --- */
 const customStyles = `
@@ -89,9 +85,6 @@ const customStyles = `
   .animate-slide-left { animation: slideInLeft 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) forwards; }
   .animate-slide-right { animation: slideInRight 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) forwards; }
   
-  /* SCROLLBAR INVISIBLE */
-  ::-webkit-scrollbar { display: none; }
-  html, body { scrollbar-width: none; -ms-overflow-style: none; }
 
   /* GLASSMORPHISM */
   .glass-panel {
@@ -159,218 +152,78 @@ const CountdownUnit = ({ value, label }) => (
   </div>
 );
 
+function useCompteARebours(date) {
+  const cible = date ? new Date(date).getTime() : null;
+  const [maintenant, setMaintenant] = useState(() => Date.now());
+  const reste = cible ? Math.max(0, cible - maintenant) : 0;
+  const actif = reste > 0;
+  useEffect(() => {
+    if (!actif) return undefined;
+    const minuterie = setInterval(() => setMaintenant(Date.now()), 1000);
+    return () => clearInterval(minuterie);
+  }, [actif]);
+  return actif && {
+    days: Math.floor(reste / 86400000),
+    hours: Math.floor(reste / 3600000) % 24,
+    minutes: Math.floor(reste / 60000) % 60,
+    seconds: Math.floor(reste / 1000) % 60,
+  };
+}
+
 export default function Home() {
-  const navigate = useNavigate();
-  const { darkMode, toggleDarkMode } = useDarkMode();
-  
-  // États
-  const [currentUser, setCurrentUser] = useState(null);
-  const [userRole, setUserRole] = useState(null);
-  const [isMenuOpen, setIsMenuOpen] = useState(false);
-  const menuRef = useRef(null);
-
+  const { parametres, estStaff } = useSession();
   const [showVideoPopup, setShowVideoPopup] = useState(false);
-  const [scrolled, setScrolled] = useState(false);
-  const [countdown, setCountdown] = useState({ days: 0, hours: 0, minutes: 0, seconds: 0 });
-  const [stats, setStats] = useState({ families: 0, years: 0, sacrifices: 0, satisfaction: 0 });
-  
-  // Index du carrousel
+  const [avancement, setAvancement] = useState(0);
   const [currentIndex, setCurrentIndex] = useState(0);
-
   const statsRef = useRef(null);
-  
-  // --- DATE MODIFIÉE : VENDREDI 3 AVRIL 2026 A 06H00 (HEURE FRANÇAISE) ---
-  // On utilise le format ISO avec le fuseau horaire +02:00 (Heure d'été en France) 
-  // pour s'assurer de la justesse de l'heure peu importe où se trouve l'utilisateur
-  const openingDate = new Date("2026-04-03T06:00:00+02:00").getTime();
+
+  const ouvert = parametres?.ventes_ouvertes;
+  const countdown = useCompteARebours(ouvert ? null : parametres?.date_ouverture);
+  const annees = parametres?.annees_experience ?? 10;
+  const stats = {
+    families: Math.floor(10000 * avancement), years: Math.floor(annees * avancement),
+    sacrifices: Math.floor(10000 * avancement), satisfaction: Math.floor(100 * avancement),
+  };
 
   useEffect(() => {
-    const checkUser = async () => {
-        const { data: { user } } = await supabase.auth.getUser();
-        if (user) {
-            setCurrentUser(user);
-            fetchUserRole(user.id);
-        }
-    };
-    checkUser();
-
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, session) => {
-      const user = session?.user ?? null;
-      setCurrentUser(user);
-      if (user) {
-          fetchUserRole(user.id);
-      } else {
-          setUserRole(null);
-      }
-    });
-
-    const handleClickOutside = (event) => {
-      if (menuRef.current && !menuRef.current.contains(event.target)) {
-        setIsMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-
-    const timer = setInterval(() => {
-      const now = new Date().getTime();
-      const diff = openingDate - now;
-      if (diff <= 0) {
-        setCountdown({ days: 0, hours: 0, minutes: 0, seconds: 0 });
-      } else {
-        setCountdown({
-          days: Math.floor(diff / (1000 * 60 * 60 * 24)),
-          hours: Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60)),
-          minutes: Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60)),
-          seconds: Math.floor((diff % (1000 * 60)) / 1000),
-        });
-      }
-    }, 1000);
-
-    // Carrousel Timer (3.5s)
-    const galleryTimer = setInterval(() => {
-        setCurrentIndex((prev) => (prev === carouselData.length - 1 ? 0 : prev + 1));
-    }, 3500);
-
-    const handleScroll = () => setScrolled(window.scrollY > 20);
-    window.addEventListener("scroll", handleScroll);
-
-    const observer = new IntersectionObserver((entries) => {
-        if (entries[0].isIntersecting) {
-            animateStats();
-            observer.disconnect();
-        }
-    }, { threshold: 0.5 });
-    
-    if (statsRef.current) observer.observe(statsRef.current);
-
+    // Pas d'animation pour les personnes qui les ont désactivées sur leur appareil
+    const calme = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const galerie = calme ? null : setInterval(() => setCurrentIndex((i) => (i + 1) % carouselData.length), 3500);
+    let compteur;
+    const observer = new IntersectionObserver(([entree]) => {
+      if (!entree.isIntersecting) return;
+      observer.disconnect();
+      if (calme) return setAvancement(1);
+      const debut = performance.now();
+      compteur = setInterval(() => {
+        const progres = Math.min(1, (performance.now() - debut) / 2000);
+        setAvancement(1 - (1 - progres) ** 3);
+        if (progres === 1) clearInterval(compteur);
+      }, 33);
+    }, { threshold: 0.3 });
+    observer.observe(statsRef.current);
     return () => {
-      subscription.unsubscribe();
-      document.removeEventListener("mousedown", handleClickOutside);
-      clearInterval(timer);
-      clearInterval(galleryTimer);
-      window.removeEventListener("scroll", handleScroll);
+      clearInterval(galerie);
+      clearInterval(compteur);
       observer.disconnect();
     };
   }, []);
 
-  const fetchUserRole = async (userId) => {
-      try {
-          const { data } = await supabase.from('profiles').select('role').eq('id', userId).single();
-          setUserRole(data ? data.role : 'client');
-      } catch (e) {
-          console.error("Erreur role:", e);
-          setUserRole('client');
-      }
-  };
-
-  const handleLogout = async () => {
-    await supabase.auth.signOut();
-    setIsMenuOpen(false);
-    setCurrentUser(null);
-    setUserRole(null);
-    navigate("/");
-  };
-
-  const animateStats = () => {
-    const targets = { families: 10000, years: 9, sacrifices: 10000, satisfaction: 100 };
-    const duration = 2000;
-    const steps = 60;
-    let step = 0;
-    const interval = setInterval(() => {
-      step++;
-      const progress = step / steps;
-      const ease = 1 - Math.pow(1 - progress, 3);
-      setStats({
-        families: Math.floor(targets.families * ease),
-        years: Math.floor(targets.years * ease),
-        sacrifices: Math.floor(targets.sacrifices * ease),
-        satisfaction: Math.floor(targets.satisfaction * ease)
-      });
-      if (step >= steps) clearInterval(interval);
-    }, duration / steps);
-  };
-
-  const isStaff = ['admin_global', 'admin_site', 'vendeur'].includes(userRole);
+  useEffect(() => {
+    if (!showVideoPopup) return undefined;
+    const fermer = (e) => { if (e.key === "Escape") setShowVideoPopup(false); };
+    document.addEventListener("keydown", fermer);
+    return () => document.removeEventListener("keydown", fermer);
+  }, [showVideoPopup]);
 
   // Helper pour obtenir les données actuelles
   const currentData = carouselData[currentIndex];
 
   return (
-    <div className={`min-h-screen font-sans selection:bg-green-500 selection:text-white ${darkMode ? 'dark bg-slate-900' : 'bg-slate-50'} transition-colors duration-500 overflow-x-hidden`}>
+    <div className="min-h-screen font-sans selection:bg-green-500 selection:text-white bg-slate-50 dark:bg-slate-900 transition-colors duration-500 overflow-x-hidden">
       <style>{customStyles}</style>
 
-      {/* --- NAVBAR --- */}
-      <nav 
-        className={`fixed top-0 inset-x-0 z-50 transition-all duration-300 ease-in-out px-4 sm:px-8 py-4 ${
-          scrolled 
-          ? 'bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl border-b border-slate-200/50 dark:border-slate-700/50 shadow-lg shadow-black/5' 
-          : 'bg-transparent pt-6'
-        }`}
-      >
-        <div className="max-w-7xl mx-auto flex justify-between items-center">
-            <div className={`text-2xl font-black tracking-tighter flex items-center gap-2 ${scrolled ? 'text-slate-800 dark:text-white' : 'text-white'}`}>
-                <div className="w-8 h-8 bg-gradient-to-tr from-green-400 to-emerald-600 rounded-lg flex items-center justify-center text-white text-xs">G</div>
-                GRAMMONT
-            </div>
-            
-            <div className="flex items-center gap-4">
-                {currentUser ? (
-                    <div className="relative" ref={menuRef}>
-                        <button 
-                            onClick={() => setIsMenuOpen(!isMenuOpen)}
-                            className={`hidden sm:flex items-center gap-3 px-2 pl-3 py-1.5 rounded-full backdrop-blur-md transition-all cursor-pointer hover:shadow-lg ${
-                                scrolled 
-                                ? 'bg-slate-100/50 dark:bg-slate-800/50 text-slate-700 dark:text-white border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800' 
-                                : 'bg-white/10 text-white border border-white/20 hover:bg-white/20'
-                            }`}
-                        >
-                            <div className="p-1.5 bg-green-500 rounded-full text-white"><FiUser className="text-sm" /></div>
-                            <div className="flex flex-col items-start text-xs leading-none pr-1">
-                                <span className="opacity-70 font-medium">Bonjour</span>
-                                <span className="font-bold max-w-[100px] truncate">{currentUser.email?.split('@')[0]}</span>
-                            </div>
-                            <FiChevronDown className={`ml-1 transition-transform duration-300 ${isMenuOpen ? 'rotate-180' : ''}`} />
-                        </button>
-                        {isMenuOpen && (
-                            <div className="absolute top-full right-0 mt-3 w-56 bg-white dark:bg-slate-800 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-700 overflow-hidden animate-in fade-in zoom-in-95 duration-200 origin-top-right">
-                                <div className="p-3 border-b border-slate-100 dark:border-slate-700">
-                                    <p className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-1">Mon Compte</p>
-                                    <p className="text-sm font-bold text-slate-800 dark:text-white truncate">{currentUser.email}</p>
-                                    {userRole && <span className="inline-block mt-1 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-slate-100 dark:bg-slate-700 text-slate-500">{userRole === 'client' ? 'Client' : 'Staff'}</span>}
-                                </div>
-                                <div className="p-2 space-y-1">
-                                    <button onClick={() => { setIsMenuOpen(false); navigate('/account'); }} className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50 rounded-xl transition-colors text-left">
-                                        <FiSettings className="text-indigo-500" /> Mon Compte
-                                    </button>
-                                    {isStaff ? (
-                                        <button onClick={() => { setIsMenuOpen(false); navigate('/dashboard'); }} className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50 rounded-xl transition-colors text-left">
-                                            <FiGrid className="text-orange-500" /> Dashboard
-                                        </button>
-                                    ) : (
-                                        <button onClick={() => { setIsMenuOpen(false); navigate('/reservation'); }} className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700/50 rounded-xl transition-colors text-left">
-                                            <FiCalendar className="text-green-500" /> Réserver
-                                        </button>
-                                    )}
-                                </div>
-                                <div className="p-2 border-t border-slate-100 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/50">
-                                    <button onClick={handleLogout} className="w-full flex items-center gap-3 px-3 py-2.5 text-sm font-bold text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl transition-colors text-left">
-                                        <FiLogOut /> Se déconnecter
-                                    </button>
-                                </div>
-                            </div>
-                        )}
-                    </div>
-                ) : (
-                    <button onClick={() => navigate("/auth")} className={`flex items-center gap-2 px-5 py-2.5 rounded-full font-bold text-sm transition-all shadow-lg hover:scale-105 active:scale-95 ${scrolled ? 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-900' : 'bg-white text-green-900 hover:bg-green-50'}`}>
-                        <FiLogIn /> <span>Se connecter</span>
-                    </button>
-                )}
-                <button onClick={toggleDarkMode} className={`w-10 h-10 rounded-full flex items-center justify-center transition-all ${scrolled ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700' : 'bg-white/10 text-white hover:bg-white/20 backdrop-blur-md'}`}>
-                    {darkMode ? <FiSun className="text-xl" /> : <FiMoon className="text-xl" />}
-                </button>
-            </div>
-        </div>
-      </nav>
+      <BarrePublique transparente />
 
       {/* --- HERO SECTION --- */}
       <section className="relative min-h-screen flex items-center pt-24 pb-20 overflow-hidden">
@@ -390,13 +243,12 @@ export default function Home() {
             <div className="w-full lg:w-1/2 space-y-8 text-center lg:text-left animate-fade-in-up">
                 <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full glass-panel border-green-500/30">
                     <span className="relative flex h-3 w-3"><span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span><span className="relative inline-flex rounded-full h-3 w-3 bg-green-500"></span></span>
-                    <span className="text-green-300 text-xs font-bold uppercase tracking-wider">Ouverture des réservations</span>
+                    <span className="text-green-300 text-xs font-bold uppercase tracking-wider">{parametres?.titre_evenement} : {ouvert ? "réservations ouvertes" : countdown ? "ouverture prochaine" : "réservations fermées"}</span>
                 </div>
                 <h1 className="text-5xl lg:text-7xl font-bold text-white leading-[1.1] tracking-tight">L'Aïd al-Adha <br/><span className="text-transparent bg-clip-text bg-gradient-to-r from-green-400 to-emerald-200">Serein & Sacré</span></h1>
                 <p className="text-lg text-slate-300 max-w-lg mx-auto lg:mx-0 leading-relaxed">Une solution clé en main respectant strictement le rite et les normes sanitaires. Réservez votre créneau en toute tranquillité.</p>
 
-                {/* TEXTE AJOUTÉ ICI */}
-                <div className="pt-2">
+                {countdown && <div className="pt-2" role="timer">
                     <p className="text-green-400 font-bold text-sm uppercase tracking-widest mb-3 text-center lg:text-left">
                         Ouverture des réservations dans :
                     </p>
@@ -406,16 +258,16 @@ export default function Home() {
                         <CountdownUnit value={countdown.minutes} label="Min" />
                         <CountdownUnit value={countdown.seconds} label="Sec" />
                     </div>
-                </div>
+                </div>}
 
                 <div className="flex flex-col sm:flex-row items-center gap-4 justify-center lg:justify-start pt-4">
-                    <button 
-                        onClick={() => navigate(currentUser ? "/reservation" : "/auth")}
+                    <Link
+                        to={estStaff ? "/dashboard" : "/reservation"}
                         className="group relative px-8 py-4 bg-gradient-to-r from-green-500 to-emerald-600 rounded-2xl font-bold text-white shadow-lg shadow-green-500/25 hover:shadow-green-500/50 hover:scale-105 transition-all duration-300 w-full sm:w-auto overflow-hidden"
                     >
                         <div className="absolute inset-0 bg-white/20 group-hover:translate-x-full transition-transform duration-500 ease-out skew-x-12 -translate-x-full"></div>
-                        <span className="relative flex items-center justify-center gap-2">{currentUser ? (isStaff ? "Tableau de bord" : "Réserver maintenant") : "Réserver maintenant"} <FiArrowRight /></span>
-                    </button>
+                        <span className="relative flex items-center justify-center gap-2">{estStaff ? "Tableau de bord" : ouvert ? "Réserver maintenant" : "Comment réserver"} <FiArrowRight /></span>
+                    </Link>
                     <button onClick={() => document.getElementById('about').scrollIntoView({ behavior: 'smooth'})} className="px-8 py-4 rounded-2xl font-bold text-white border border-white/20 hover:bg-white/10 transition-all w-full sm:w-auto">En savoir plus</button>
                 </div>
             </div>
@@ -462,7 +314,7 @@ export default function Home() {
                             </div>
                             <div>
                                 <p className="text-[10px] text-slate-300 uppercase tracking-wider font-semibold">{currentData.top.sub}</p>
-                                <p className="text-white font-bold text-sm leading-tight">{currentData.top.title}</p>
+                                <p className="text-white font-bold text-sm leading-tight">{currentData.top.title ?? `${annees} ans`}</p>
                             </div>
                         </div>
 
@@ -539,7 +391,7 @@ export default function Home() {
           </div>
 
           {/* Video Card Container */}
-          <div className="relative max-w-4xl mx-auto group cursor-pointer" onClick={() => setShowVideoPopup(true)}>
+          <button type="button" aria-label="Regarder la vidéo" className="block text-left w-full relative max-w-4xl mx-auto group cursor-pointer" onClick={() => setShowVideoPopup(true)}>
              
              {/* Decorative Border / Glow */}
              <div className="absolute -inset-1 bg-gradient-to-r from-green-500 to-teal-500 rounded-3xl blur opacity-30 group-hover:opacity-60 transition duration-500"></div>
@@ -579,7 +431,7 @@ export default function Home() {
                 </div>
 
              </div>
-          </div>
+          </button>
 
         </div>
       </section>
@@ -587,30 +439,13 @@ export default function Home() {
       {showVideoPopup && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/95 backdrop-blur-xl animate-in fade-in duration-300">
           <div className="relative w-full max-w-5xl aspect-video bg-black rounded-3xl overflow-hidden shadow-2xl ring-1 ring-white/10">
-            <button onClick={() => setShowVideoPopup(false)} className="absolute top-6 right-6 z-20 p-2 bg-black/50 hover:bg-white/20 text-white rounded-full transition-all hover:rotate-90"><FiX size={24} /></button>
-            <iframe className="w-full h-full" src="https://www.youtube.com/embed/Dsf3csUASlc?autoplay=1" title="YouTube video" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen></iframe>
+            <button autoFocus aria-label="Fermer la vidéo" onClick={() => setShowVideoPopup(false)} className="absolute top-6 right-6 z-20 p-2 bg-black/50 hover:bg-white/20 text-white rounded-full transition-all hover:rotate-90"><FiX size={24} /></button>
+            <iframe className="w-full h-full" src="https://www.youtube.com/embed/Dsf3csUASlc?autoplay=1" title="Le déroulement de l’Aïd à l’abattoir" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowFullScreen></iframe>
           </div>
         </div>
       )}
 
-      {/* --- FOOTER --- */}
-      <footer className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 pt-16 pb-8">
-        <div className="container max-w-7xl mx-auto px-6">
-            <div className="flex flex-col md:flex-row justify-between items-center gap-6 mb-12">
-                <div className="text-3xl font-black tracking-tighter text-slate-800 dark:text-white">GRAMMONT</div>
-                <div className="flex gap-8 text-sm font-medium text-slate-500 dark:text-slate-400">
-                    <a href="#" className="hover:text-green-500 transition-colors">À propos</a>
-                    <a href="#" className="hover:text-green-500 transition-colors">Tarifs</a>
-                    <a href="#" className="hover:text-green-500 transition-colors">FAQ</a>
-                    <a href="#" className="hover:text-green-500 transition-colors">Contact</a>
-                </div>
-            </div>
-            <div className="border-t border-slate-100 dark:border-slate-800 pt-8 flex flex-col md:flex-row justify-between items-center text-xs text-slate-400">
-                <p>&copy; {new Date().getFullYear()} Abattoir Grammont. Tous droits réservés.</p>
-                <p>Développé avec ❤️ pour la communauté.</p>
-            </div>
-        </div>
-      </footer>
+      <PiedDePage />
     </div>
   );
 }

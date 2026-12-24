@@ -1,49 +1,50 @@
-import { useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "../lib/supabase";
 import { useDarkMode } from "../contexts/DarkModeContext";
-import { useNotification } from "../contexts/NotificationContext";
-import { 
-  FiPackage, FiClock, FiUser, FiLogOut, FiTarget, FiMail, FiSun, FiMoon, 
-  FiCamera, FiBell, FiActivity, FiDollarSign, FiTag, FiPieChart, FiX, 
-  FiLayers, FiHome, FiSettings, FiList, FiMenu, FiChevronRight, FiMessageSquare
+import { useSession } from "../contexts/SessionContext";
+import {
+  FiActivity, FiCamera, FiChevronRight, FiClock, FiDollarSign, FiFlag, FiHome, FiList, FiLogOut, FiMenu, FiMessageSquare,
+  FiMoon, FiPackage, FiPieChart, FiSettings, FiSun, FiTag, FiTarget, FiUser, FiX
 } from "react-icons/fi";
 
-import { registerPushSubscription } from "../lib/pushNotifications";
+import { registerPushSubscription, unregisterPushSubscription } from "../lib/pushNotifications";
 
 // IMPORT DES COMPOSANTS
 import StaffChat from "../components/StaffChat";
-import Vendeur from "./Vendeur";
-import Creneaux from "./Creneaux"; 
-import Tableau from "./Tableau"; 
-import AdminSMS from "./AdminSMS";
-import PriseEnCharge from "./PriseEnCharge"; 
-import AdminLogs from "./AdminLogs"; 
-import AdminCaisse from "./AdminCaisse";
-import Bouclage from "./Bouclage";
-import AdminSettings from "./AdminSettings";
-import Statistiques from "./Statistiques";
-import AdminComptage from "./AdminComptage";
+
+const Vendeur = lazy(() => import("./Vendeur"));
+const Creneaux = lazy(() => import("./Creneaux"));
+const Tableau = lazy(() => import("./Tableau"));
+const AdminSMS = lazy(() => import("./AdminSMS"));
+const PriseEnCharge = lazy(() => import("./PriseEnCharge"));
+const JourJ = lazy(() => import("./JourJ"));
+const AdminLogs = lazy(() => import("./AdminLogs"));
+const AdminCaisse = lazy(() => import("./AdminCaisse"));
+const Bouclage = lazy(() => import("./Bouclage"));
+const AdminSettings = lazy(() => import("./AdminSettings"));
+const Statistiques = lazy(() => import("./Statistiques"));
+const AdminComptage = lazy(() => import("./AdminComptage"));
 
 // ---- CONFIGURATION DES RÔLES ET DE L'ORDRE D'AFFICHAGE ----
 const PERMS = {
-  client: { sections: [] },
-  vendeur: { sections: ["prise_en_charge", "tableau", "bouclage", "commandes"] },
-  admin_site: { sections: ["prise_en_charge", "tableau", "creneaux", "commandes", "statistiques"] },
-  admin_global: { sections: ["prise_en_charge", "tableau", "statistiques", "creneaux", "commandes", "bouclage", "finance", "caisse_comptage", "sms", "logs", "settings"] },
+  vendeur: { sections: ["prise_en_charge", "tableau", "bouclage", "jour_j", "commandes"] },
+  admin_site: { sections: ["prise_en_charge", "tableau", "jour_j", "creneaux", "commandes", "statistiques"] },
+  admin_global: { sections: ["prise_en_charge", "tableau", "statistiques", "creneaux", "commandes", "bouclage", "jour_j", "finance", "caisse_comptage", "sms", "logs", "settings"] },
 };
 
 // ---- CONFIGURATION DES ONGLETS ----
 const SECTIONS = {
   prise_en_charge: { label: "Guichet Unique", component: PriseEnCharge, Icon: FiCamera, color: "text-emerald-500", bg: "bg-emerald-50 dark:bg-emerald-500/10", border: "border-emerald-500" },
-  tableau: { label: " Global", component: Tableau, Icon: FiList, color: "text-teal-500", bg: "bg-teal-50 dark:bg-teal-500/10", border: "border-teal-500" },
+  tableau: { label: "Registre", component: Tableau, Icon: FiList, color: "text-teal-500", bg: "bg-teal-50 dark:bg-teal-500/10", border: "border-teal-500" },
   statistiques: { label: "Statistiques", component: Statistiques, Icon: FiPieChart, color: "text-rose-500", bg: "bg-rose-50 dark:bg-rose-500/10", border: "border-rose-500" },
   creneaux: { label: "Créneaux & Stock", component: Creneaux, Icon: FiClock, color: "text-blue-500", bg: "bg-blue-50 dark:bg-blue-500/10", border: "border-blue-500" },
-  commandes: { label: "Commandes Web", component: Vendeur, Icon: FiPackage, color: "text-indigo-500", bg: "bg-indigo-50 dark:bg-indigo-500/10", border: "border-indigo-500" },
+  commandes: { label: "Dernières commandes", component: Vendeur, Icon: FiPackage, color: "text-indigo-500", bg: "bg-indigo-50 dark:bg-indigo-500/10", border: "border-indigo-500" },
   bouclage: { label: "Bouclage", component: Bouclage, Icon: FiTag, color: "text-orange-500", bg: "bg-orange-50 dark:bg-orange-500/10", border: "border-orange-500" },
+  jour_j: { label: "Jour J", component: JourJ, Icon: FiFlag, color: "text-emerald-600", bg: "bg-emerald-50 dark:bg-emerald-500/10", border: "border-emerald-600" },
   finance: { label: "Comptabilité", component: AdminCaisse, Icon: FiDollarSign, color: "text-yellow-500", bg: "bg-yellow-50 dark:bg-yellow-500/10", border: "border-yellow-500" },
   caisse_comptage: { label: "Comptage Caisse", component: AdminComptage, Icon: FiTarget, color: "text-violet-500", bg: "bg-violet-50 dark:bg-violet-500/10", border: "border-violet-500" },
-  sms: { label: "Marketing", component: AdminSMS, Icon: FiMessageSquare, color: "text-purple-500", bg: "bg-purple-50 dark:bg-purple-500/10", border: "border-purple-500" },
+  sms: { label: "Messages groupés", component: AdminSMS, Icon: FiMessageSquare, color: "text-purple-500", bg: "bg-purple-50 dark:bg-purple-500/10", border: "border-purple-500" },
   logs: { label: "Traçabilité (Logs)", component: AdminLogs, Icon: FiActivity, color: "text-slate-500", bg: "bg-slate-100 dark:bg-slate-500/10", border: "border-slate-500" },
   settings: { label: "Paramètres", component: AdminSettings, Icon: FiSettings, color: "text-gray-500", bg: "bg-gray-50 dark:bg-gray-500/10", border: "border-gray-500" },
 };
@@ -51,65 +52,37 @@ const SECTIONS = {
 export default function Dashboard() {
   const navigate = useNavigate();
   const { darkMode, toggleDarkMode } = useDarkMode();
-  const { showNotification } = useNotification();
-  
-  const [loading, setLoading] = useState(true);
-  const [profile, setProfile] = useState(null);
-  const [active, setActive] = useState(null);
+  const { utilisateur, role } = useSession();
+  const allowedSections = PERMS[role]?.sections ?? [];
+
+  const [choisie, setChoisie] = useState(null);
+  const active = allowedSections.includes(choisie) ? choisie : allowedSections[0];
+  // Sections déjà visitées : montées une seule fois, jamais démontées, pour garder leur état
+  const [visitees, setVisitees] = useState([]);
+  // Dossier à ouvrir dans une section. L'objet est neuf à chaque demande : rouvrir le même dossier fonctionne.
+  const [cible, setCible] = useState(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  async function loadProfile() {
-    setLoading(true);
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) { setProfile(null); setLoading(false); return; }
+  useEffect(() => { registerPushSubscription(utilisateur.id); }, [utilisateur.id]);
 
-    const { data, error } = await supabase.from("profiles").select("id, role").eq("id", user.id).single();
-    setLoading(false);
+  /** changeTab("tableau", { ticket: 42 }) ou changeTab("prise_en_charge", { id }) */
+  const changeTab = useCallback((section, dossier) => {
+    setVisitees((v) => [...new Set([...v, PERMS[role].sections[0], section])]);
+    setChoisie(section);
+    if (dossier) setCible({ section, ...dossier });
+  }, [role]);
 
-    if (error) { showNotification("Erreur chargement profil", "error"); return; }
-
-    const p = { id: user.id, email: user.email, role: data?.role || "client" };
-    setProfile(p);
-
-    const allowed = PERMS[p.role]?.sections || [];
-    setActive((prev) => (prev && allowed.includes(prev) ? prev : allowed[0] || null));
-
-    // Enregistrement des notifications push (silencieux — ne bloque pas le chargement)
-    if (p.role !== "client") {
-      registerPushSubscription().catch(() => {});
-    }
+  async function logout() {
+    await unregisterPushSubscription();
+    await supabase.auth.signOut();
+    navigate("/");
   }
 
-  useEffect(() => {
-    loadProfile();
-    const { data: sub } = supabase.auth.onAuthStateChange(() => { loadProfile(); });
-    return () => sub?.subscription?.unsubscribe?.();
-  }, []);
-
-  const allowedSections = useMemo(() => {
-    if (!profile?.role) return [];
-    return PERMS[profile.role]?.sections || [];
-  }, [profile]);
-
-  // Sections déjà visitées : montées une seule fois, jamais démontées
-  const [mountedSections, setMountedSections] = useState(() => new Set());
-  useEffect(() => {
-    if (active) setMountedSections(prev => new Set([...prev, active]));
-  }, [active]);
-
-  const ActiveComponent = active ? SECTIONS[active]?.component : null;
-
-  async function logout() { await supabase.auth.signOut(); }
-
   const handleNavClick = (key) => {
-      setActive(key);
+      changeTab(key);
       setMobileMenuOpen(false);
   };
 
-  // Spinner uniquement au tout premier chargement (profile pas encore connu)
-  // Les refreshs de token Supabase ne doivent PAS remplacer le dashboard
-  if (loading && !profile) return <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900 text-slate-500 font-bold animate-pulse text-xl">Chargement de votre espace...</div>;
-  if (!loading && !profile) return <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900 text-slate-500 font-bold">Connexion requise</div>;
 
   return (
     <div className="flex h-screen bg-slate-50 dark:bg-slate-900 overflow-hidden font-sans text-slate-800 dark:text-slate-200 transition-colors duration-300">
@@ -161,8 +134,8 @@ export default function Dashboard() {
                       <FiUser className="text-lg"/>
                   </div>
                   <div className="flex-1 min-w-0">
-                      <p className="text-sm font-bold text-slate-900 dark:text-white truncate">{profile.email.split('@')[0]}</p>
-                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">{profile.role.replace('_', ' ')}</p>
+                      <p className="text-sm font-bold text-slate-900 dark:text-white truncate">{utilisateur.email.split('@')[0]}</p>
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase tracking-wider truncate">{role.replace('_', ' ')}</p>
                   </div>
               </div>
           </div>
@@ -218,38 +191,32 @@ export default function Dashboard() {
                     <FiHome className="text-lg"/> Site
                 </button>
                 <div className="h-8 w-px bg-slate-200 dark:bg-slate-700 mx-1 hidden sm:block"></div>
-                <button onClick={toggleDarkMode} className="p-2.5 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">{darkMode ? <FiSun className="text-xl"/> : <FiMoon className="text-xl"/>}</button>
+                <button onClick={toggleDarkMode} aria-label="Changer le thème" className="p-2.5 rounded-xl text-slate-500 hover:text-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">{darkMode ? <FiSun className="text-xl"/> : <FiMoon className="text-xl"/>}</button>
                 <button onClick={logout} className="p-2.5 rounded-xl text-red-500 hover:text-white hover:bg-red-500 bg-red-50 dark:bg-red-500/10 transition-colors" title="Déconnexion"><FiLogOut className="text-xl"/></button>
             </div>
         </header>
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-8 relative scroll-smooth">
             <div className="max-w-7xl mx-auto">
-                {/* Écran d'accueil si rien de sélectionné */}
-                {!active && (
-                    <div className="h-[60vh] flex flex-col items-center justify-center text-center">
-                        <div className="w-24 h-24 bg-slate-100 dark:bg-slate-800 rounded-full flex items-center justify-center text-slate-300 dark:text-slate-600 mb-6"><FiLayers className="text-5xl"/></div>
-                        <h2 className="text-2xl font-bold text-slate-800 dark:text-white">Sélectionnez un outil</h2>
-                        <p className="text-slate-500 mt-2">Utilisez le menu latéral pour naviguer dans votre espace.</p>
-                    </div>
-                )}
                 {/* Monté à la première visite, jamais démonté — état préservé entre onglets */}
+                <Suspense fallback={<p role="status" className="py-20 text-center text-slate-500">Chargement…</p>}>
                 {allowedSections.map(key => {
                     const Comp = SECTIONS[key]?.component;
-                    if (!Comp || !mountedSections.has(key)) return null;
+                    if (!Comp || (key !== active && !visitees.includes(key))) return null;
                     return (
                         <div key={key} className={active === key ? "animate-fade-in-up" : "hidden"}>
-                            <Comp changeTab={setActive} userRole={profile?.role} />
+                            <Comp changeTab={changeTab} userRole={role} cible={cible?.section === key ? cible : null} />
                         </div>
                     );
                 })}
+                </Suspense>
             </div>
         </main>
 
       </div>
 
       {/* ── Chat Staff ── */}
-      <StaffChat changeTab={setActive} />
+      <StaffChat changeTab={changeTab} />
 
     </div>
   );

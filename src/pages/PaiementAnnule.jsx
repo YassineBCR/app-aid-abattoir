@@ -8,7 +8,7 @@ export default function PaiementAnnule() {
         <FiAlertCircle className="text-5xl text-orange-500 mx-auto mb-4" />
         <h1 className="text-2xl font-bold text-slate-800 dark:text-white">Paiement Interrompu</h1>
         <p className="text-slate-600 dark:text-slate-400 mt-4">
-          Vous n'avez pas été débité. Bonne nouvelle : <strong>votre panier est conservé</strong> jusqu'à la fin de votre chronomètre (10 minutes max).
+          Vous n'avez pas été débité. Bonne nouvelle : <strong>votre panier est conservé</strong> pendant quelques minutes. Le temps restant est affiché à côté du panier.
         </p>
         
         <div className="mt-8 flex flex-col sm:flex-row gap-4 justify-center">

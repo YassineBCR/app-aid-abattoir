@@ -1,13 +1,20 @@
-import { useState, useEffect } from "react";
-import { useNavigate } from "react-router-dom";
+import { useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { supabase } from "../lib/supabase";
 import { FiMail, FiLock, FiUser, FiArrowRight, FiCheck, FiAlertCircle, FiChevronLeft, FiX } from "react-icons/fi";
 
 export default function Auth() {
   const navigate = useNavigate();
+  // Page demandée avant la connexion
+  const retour = useLocation().state?.retour || "/";
   
   // États : 'login' | 'register' | 'forgot'
-  const [view, setView] = useState("login");
+  const [view, changerVue] = useState("login");
+  const setView = (vue) => {
+    changerVue(vue);
+    setError(null);
+    setMessage(null);
+  };
   
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -22,12 +29,6 @@ export default function Auth() {
   const isLengthValid = password.length >= 12;
   const hasUppercase = /[A-Z]/.test(password);
 
-  // Nettoyer les messages quand on change de vue
-  useEffect(() => {
-    setError(null);
-    setMessage(null);
-  }, [view]);
-
   // --- 1. CONNEXION ---
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -40,11 +41,12 @@ export default function Auth() {
     });
 
     if (error) {
-      setError("Email ou mot de passe incorrect.");
+      setError(error.code === "email_not_confirmed"
+        ? "Confirmez d'abord votre adresse avec le lien reçu par email."
+        : "Email ou mot de passe incorrect.");
       setLoading(false);
     } else {
-      // REDIRECTION VERS L'ACCUEIL ICI
-      navigate("/");
+      navigate(retour, { replace: true });
     }
   };
 
@@ -65,26 +67,23 @@ export default function Auth() {
 
     setLoading(true);
 
-    const { error } = await supabase.auth.signUp({
+    const { data, error } = await supabase.auth.signUp({
       email,
       password,
       options: {
         data: { full_name: fullName },
+        emailRedirectTo: window.location.origin,
       },
     });
 
     if (error) {
-      setError(error.message);
-      setLoading(false);
+      setError(error.code === "user_already_exists" ? "Un compte existe déjà avec cet email. Connectez-vous." : error.message);
+    } else if (data.session) {
+      navigate(retour, { replace: true });
     } else {
-      // Message modifié ici
-      setMessage("Compte créé avec succès, vous allez être redirigé.");
-      
-      // REDIRECTION VERS L'ACCUEIL APRES 3 SECONDES POUR LAISSER LE TEMPS DE LIRE
-      setTimeout(() => {
-        navigate("/");
-      }, 3000);
+      setMessage("Compte créé. Ouvrez le lien reçu par email pour l'activer, puis connectez-vous.");
     }
+    setLoading(false);
   };
 
   // --- 3. MOT DE PASSE OUBLIÉ ---

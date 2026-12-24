@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 import { DarkModeProvider } from "./contexts/DarkModeContext";
 import { NotificationProvider } from "./contexts/NotificationContext";
+import { SessionProvider } from "./contexts/SessionContext";
 import App from "./App.jsx";
 import "./index.css";
 
@@ -11,7 +12,9 @@ ReactDOM.createRoot(document.getElementById("root")).render(
     <BrowserRouter>
       <DarkModeProvider>
         <NotificationProvider>
-          <App />
+          <SessionProvider>
+            <App />
+          </SessionProvider>
         </NotificationProvider>
       </DarkModeProvider>
     </BrowserRouter>

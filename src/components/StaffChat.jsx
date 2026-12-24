@@ -20,7 +20,9 @@ function playNotifSound() {
     gain.gain.setValueAtTime(0.25, ctx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
     osc.start(ctx.currentTime); osc.stop(ctx.currentTime + 0.35);
-  } catch (_) {}
+  } catch {
+    // Le navigateur bloque le son tant que la page n'a pas été touchée
+  }
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -362,8 +364,7 @@ export default function StaffChat({ changeTab }) {
   // ── Clic sur #ticket ──────────────────────────────────────────────────────
   const handleTicketClick = (ticketNum) => {
     if (!changeTab) return;
-    sessionStorage.setItem("tableau_search_ticket", ticketNum.toString());
-    changeTab("tableau");
+    changeTab("tableau", { ticket: Number(ticketNum) });
     setIsOpen(false);
   };
 

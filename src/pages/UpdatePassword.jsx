@@ -47,7 +47,7 @@ export default function UpdatePassword() {
       setSuccess(true);
       setLoading(false);
       setTimeout(() => {
-        navigate("/dashboard");
+        navigate("/");
       }, 2000);
     }
   };

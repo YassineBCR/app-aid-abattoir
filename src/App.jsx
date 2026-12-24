@@ -1,110 +1,52 @@
-import { useEffect, useState } from "react";
-import { Routes, Route, useNavigate, useLocation } from "react-router-dom";
-import { supabase } from "./lib/supabase";
-
+import { lazy, Suspense } from "react";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { useSession } from "./contexts/SessionContext";
 import Home from "./pages/Home";
-import Auth from "./pages/Auth";
-import Dashboard from "./pages/Dashboard";
-import PaiementOk from "./pages/PaiementOk"; 
-import PaiementAnnule from "./pages/PaiementAnnule";
-import MockPay from "./pages/Mockpay"; 
-import UpdatePassword from "./pages/UpdatePassword"; 
-import Bouclage from "./pages/Bouclage";
-import Account from "./pages/Account";
-import Reservation from "./pages/Reservation";
-import PaiementReussi from "./pages/PaiementReussi";
-import PaiementStripe from './pages/PaiementStripe';
-import PriseEnCharge from './pages/PriseEnCharge'; // Ajout de l'import manquant !
 
-// import Navbar from "./components/Navbar"; // Décommente quand tu voudras le menu
+const Auth = lazy(() => import("./pages/Auth"));
+const UpdatePassword = lazy(() => import("./pages/UpdatePassword"));
+const Account = lazy(() => import("./pages/Account"));
+const Reservation = lazy(() => import("./pages/Reservation"));
+const MesReservations = lazy(() => import("./pages/MesReservations"));
+const PaiementReussi = lazy(() => import("./pages/PaiementReussi"));
+const PaiementAnnule = lazy(() => import("./pages/PaiementAnnule"));
+const PageLegale = lazy(() => import("./pages/PageLegale"));
+const Dashboard = lazy(() => import("./pages/Dashboard"));
 
-function AppRoutes() {
-  const [loading, setLoading] = useState(true);
-  const [session, setSession] = useState(null);
-  const navigate = useNavigate();
-  const location = useLocation();
+const Attente = () => (
+  <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900" role="status" aria-label="Chargement">
+    <div className="w-12 h-12 border-4 border-emerald-200 border-t-emerald-600 rounded-full animate-spin" />
+  </div>
+);
 
-  useEffect(() => {
-    let mounted = true;
+/** Page réservée aux personnes connectées, ou à l'équipe. */
+function Protegee({ equipe = false, children }) {
+  const { utilisateur, chargement, estStaff } = useSession();
+  const { pathname, search } = useLocation();
+  if (chargement) return <Attente />;
+  if (!utilisateur) return <Navigate to="/auth" replace state={{ retour: pathname + search }} />;
+  if (equipe && !estStaff) return <Navigate to="/mes-reservations" replace />;
+  return children;
+}
 
-    // Pages accessibles sans vérification stricte
-    const isPublicPage = 
-      location.pathname.startsWith("/paiement") || 
-      location.pathname.startsWith("/mock-pay") ||
-      location.pathname === "/update-password";
-
-    async function init() {
-      const { data } = await supabase.auth.getSession();
-      if (!mounted) return;
-
-      if (data.session) {
-        setSession(data.session);
-        // NOTE: On NE redirige PAS automatiquement vers dashboard ici
-        // pour laisser l'utilisateur sur la page d'accueil s'il le souhaite.
-      } else {
-        setSession(null);
-        // Sécurité : Si on essaie d'aller sur dashboard sans être connecté, on renvoie à l'accueil
-        if (!isPublicPage && location.pathname.startsWith("/dashboard")) {
-          navigate("/", { replace: true });
-        }
-      }
-      setLoading(false);
-    }
-
-    init();
-
-    const { data: sub } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession ?? null);
-      
-      const isPublicNow = 
-        location.pathname.startsWith("/paiement") || 
-        location.pathname.startsWith("/mock-pay") ||
-        location.pathname === "/update-password";
-
-      if (!isPublicNow) {
-        // Si on se déconnecte alors qu'on était sur le dashboard -> Hop accueil
-        if (!newSession && location.pathname.startsWith("/dashboard")) {
-          navigate("/", { replace: true });
-        }
-      }
-    });
-
-    return () => {
-      mounted = false;
-      sub?.subscription?.unsubscribe?.();
-    };
-  }, [navigate, location.pathname]);
-
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-slate-50 dark:bg-slate-900 flex items-center justify-center">
-        <div className="w-16 h-16 border-4 border-green-200 border-t-green-600 rounded-full animate-spin"></div>
-      </div>
-    );
-  }
-
+export default function App() {
   return (
-    <>
-      {/* <Navbar session={session} /> */}
+    <Suspense fallback={<Attente />}>
       <Routes>
         <Route path="/" element={<Home />} />
         <Route path="/auth" element={<Auth />} />
         <Route path="/update-password" element={<UpdatePassword />} />
-        <Route path="/dashboard/*" element={<Dashboard />} />
-        <Route path="/paiement-ok" element={<PaiementOk />} />
-        <Route path="/paiement-annule" element={<PaiementAnnule />} />
-        <Route path="/mock-pay" element={<MockPay />} />
-        <Route path="/bouclage" element={<Bouclage />} />
-        <Route path="/account" element={<Account />} />
-        <Route path="/reservation" element={<Reservation />} />
-        <Route path="/paiement" element={<PaiementStripe />} /> 
+        <Route path="/account" element={<Protegee><Account /></Protegee>} />
+        <Route path="/reservation" element={<Protegee><Reservation /></Protegee>} />
+        <Route path="/mes-reservations" element={<Protegee><MesReservations /></Protegee>} />
         <Route path="/paiement-reussi" element={<PaiementReussi />} />
-        {/* Les deux routes corrigées (Terrain et Guichet) */}
-        <Route path="/prise-en-charge" element={<PriseEnCharge />} />
-
+        <Route path="/paiement-annule" element={<PaiementAnnule />} />
+        <Route path="/mentions-legales" element={<PageLegale texte="mentions_legales" titre="Mentions légales" />} />
+        <Route path="/conditions-de-vente" element={<PageLegale texte="conditions_vente" titre="Conditions de vente" />} />
+        <Route path="/confidentialite" element={<PageLegale texte="confidentialite" titre="Confidentialité" />} />
+        <Route path="/dashboard/*" element={<Protegee equipe><Dashboard /></Protegee>} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-    </>
+    </Suspense>
   );
 }
-
-export default AppRoutes;

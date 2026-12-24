@@ -1,39 +1,23 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useSession } from "../contexts/SessionContext";
 import { supabase } from "../lib/supabase";
-import { FiUser, FiMail, FiLock, FiSave, FiAlertCircle, FiCheck, FiArrowLeft, FiLogOut } from "react-icons/fi";
+import { FiUser, FiMail, FiLock, FiSave, FiAlertCircle, FiCheck, FiArrowLeft } from "react-icons/fi";
 
 export default function Account() {
   const navigate = useNavigate();
+  const { utilisateur } = useSession();
   const [loading, setLoading] = useState(false);
-  const [fetching, setFetching] = useState(true);
   const [message, setMessage] = useState(null);
   const [error, setError] = useState(null);
 
   const [formData, setFormData] = useState({
-    fullName: "",
-    email: "",
+    fullName: utilisateur.user_metadata?.full_name || "",
+    email: utilisateur.email,
     password: "", 
     confirmPassword: ""
   });
 
-  // Charger les données
-  useEffect(() => {
-    const loadUserData = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        navigate("/auth");
-        return;
-      }
-      setFormData(prev => ({
-        ...prev,
-        email: user.email,
-        fullName: user.user_metadata?.full_name || ""
-      }));
-      setFetching(false);
-    };
-    loadUserData();
-  }, [navigate]);
 
   const handleChange = (e) => {
     setFormData({ ...formData, [e.target.name]: e.target.value });
@@ -48,10 +32,12 @@ export default function Account() {
     try {
       const updates = { data: { full_name: formData.fullName } };
 
-      if (formData.email !== formData.email) updates.email = formData.email;
+      const email = formData.email.trim().toLowerCase();
+      if (email !== utilisateur.email) updates.email = email;
       
       if (formData.password) {
         if (formData.password !== formData.confirmPassword) throw new Error("Les mots de passe ne correspondent pas.");
+        if (formData.password.length < 12 || !/[A-Z]/.test(formData.password)) throw new Error("Le mot de passe doit contenir au moins 12 caractères et une majuscule.");
         updates.password = formData.password;
       }
 
@@ -59,7 +45,7 @@ export default function Account() {
       if (error) throw error;
 
       setMessage("Profil mis à jour avec succès !");
-      if (updates.email) setMessage("Email mis à jour ! Vérifiez votre boîte de réception.");
+      if (updates.email) setMessage("Presque terminé : ouvrez le lien envoyé à votre nouvelle adresse pour confirmer le changement.");
       
       setFormData(prev => ({ ...prev, password: "", confirmPassword: "" }));
 
@@ -70,7 +56,6 @@ export default function Account() {
     }
   };
 
-  if (fetching) return <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-900">Chargement...</div>;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 via-green-50 to-emerald-50 dark:from-slate-900 dark:via-slate-800 dark:to-slate-900 py-12 px-4 sm:px-6 lg:px-8 flex items-center justify-center">
