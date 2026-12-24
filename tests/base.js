@@ -1,5 +1,6 @@
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync } from 'node:fs';
+import { afterEach } from 'node:test';
 
 const MIGRATION = new URL('../supabase/migrations/20261224120000_socle_securise.sql', import.meta.url);
 export const migration = readFileSync(MIGRATION, 'utf8');
@@ -24,15 +25,19 @@ async function demarrer(avant = '') {
   return db;
 }
 
+const ouvertes = [];
+afterEach(() => Promise.all(ouvertes.splice(0).map((db) => db.close())));
+
 // La base migrée est préparée une seule fois par fichier de tests, puis copiée
 let modele;
 const copier = async () => {
-  modele ??= demarrer().then((db) => db.dumpDataDir('none'));
+  modele ??= demarrer().then(async (db) => { const copie = await db.dumpDataDir('none'); await db.close(); return copie; });
   return PGlite.create({ loadDataDir: await modele });
 };
 
 export async function creerBase({ avant } = {}) {
   const db = avant ? await demarrer(avant) : await copier();
+  ouvertes.push(db);
 
   const comptes = {};
   for (const [nom, role] of Object.entries({
