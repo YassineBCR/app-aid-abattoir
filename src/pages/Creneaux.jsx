@@ -1,12 +1,40 @@
-import { useState, useEffect } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { exiger, rpc, supabase, toutCharger } from "../lib/supabase";
+import { formatJour, heure, nomDuJour, statutMetier } from "../lib/outils";
 import { useNotification } from "../contexts/NotificationContext";
 import {
   FiClock, FiUsers, FiEdit3, FiPlus, FiTrash2, FiPieChart, FiEye, FiSearch, FiPrinter, FiPhone, FiFileText, FiX, FiCalendar,
   FiBox, FiTag, FiXCircle, FiCheck, FiLayers, FiUser, FiInfo, FiGrid, FiSettings, FiGlobe, FiEyeOff,
   FiZap, FiAlertTriangle, FiChevronRight
 } from "react-icons/fi";
-import { logAction } from "../lib/logger";
+import { logAction } from "../lib/journal";
+
+const chargerJours = () => exiger(supabase.from("jours_fete").select("*").order("numero"));
+const chargerCreneaux = () => exiger(supabase.from("creneaux_horaires").select("*").order("date").order("heure_debut"));
+const ticketsDuCreneau = (id) => toutCharger(() => supabase.from("commandes").select("*").eq("creneau_id", id).order("ticket_num").order("id"));
+
+/** Recharge à l'ouverture, puis à chaque changement dans la base, en regroupant les changements rapprochés. */
+function useTempsReel(nom, tables, charger) {
+  const dernier = useRef(charger);
+  useEffect(() => { dernier.current = charger; }, [charger]);
+  useEffect(() => { charger(); }, [charger]);
+  const liste = tables.join(",");
+  useEffect(() => {
+    let attente;
+    const canal = supabase.channel(nom);
+    for (const table of liste.split(",")) {
+      canal.on("postgres_changes", { event: "*", schema: "public", table }, () => {
+        clearTimeout(attente);
+        attente = setTimeout(() => dernier.current(), 1500);
+      });
+    }
+    canal.subscribe();
+    return () => {
+      clearTimeout(attente);
+      supabase.removeChannel(canal);
+    };
+  }, [nom, liste]);
+}
 
 // =========================================================
 // SOUS-COMPOSANT 1 : GESTION DES CRENEAUX
@@ -44,42 +72,41 @@ function CreneauxManager({ userRole }) {
   const [urgenceLoading, setUrgenceLoading]             = useState(false);
   const [urgenceSlotExists, setUrgenceSlotExists]       = useState(false);
 
-  const fetchCreneaux = async () => {
+  const fetchCreneaux = useCallback(async () => {
     try {
-      const { data: jours } = await supabase.from("jours_fete").select("*").order("numero", { ascending: true });
-      setJoursConfig(jours || []);
-
-      const { data: slots, error } = await supabase.from("creneaux_horaires").select("*").order("date", { ascending: true }).order("heure_debut", { ascending: true });
-      if (error) throw error;
-
-      const slotsWithCounts = await Promise.all(slots.map(async (slot) => {
-          const { count } = await supabase.from("commandes").select("*", { count: 'exact', head: true }).eq("creneau_id", slot.id);
-          return { ...slot, remplissage: count || 0 };
+      const [jours, slots, occupation] = await Promise.all([chargerJours(), chargerCreneaux(), rpc("occupation_creneaux")]);
+      const parCreneau = new Map(occupation.map((o) => [o.creneau_id, o]));
+      const liste = slots.map((slot) => ({
+        ...slot,
+        remplissage: Number(parCreneau.get(slot.id)?.vendus ?? 0),
+        en_stock: Number(parCreneau.get(slot.id)?.en_stock ?? 0),
       }));
-
-      const totQuota = slotsWithCounts.reduce((acc, curr) => acc + (curr.capacite_max || 0), 0);
-      const totResa = slotsWithCounts.reduce((acc, curr) => acc + (curr.remplissage || 0), 0);
-      setStats({ totalQuota: totQuota, totalResa: totResa, percent: totQuota > 0 ? Math.round((totResa / totQuota) * 100) : 0 });
-      setCreneaux(slotsWithCounts);
-    } catch (error) { console.error(error); } finally { setLoading(false); }
-  };
-
-  useEffect(() => {
-    fetchCreneaux();
-    const sub = supabase.channel('creneaux-live')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'commandes' }, () => fetchCreneaux())
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'creneaux_horaires' }, () => fetchCreneaux())
-      .subscribe();
-    return () => { supabase.removeChannel(sub); };
-  }, []);
+      const totalQuota = liste.reduce((somme, c) => somme + (c.capacite_max || 0), 0);
+      const totalResa = liste.reduce((somme, c) => somme + c.remplissage, 0);
+      setJoursConfig(jours);
+      setCreneaux(liste);
+      setStats({ totalQuota, totalResa, percent: totalQuota > 0 ? Math.round((totalResa / totalQuota) * 100) : 0 });
+    } catch {
+      showNotification("Les créneaux n'ont pas pu être chargés.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [showNotification]);
+  useTempsReel("creneaux-live", ["commandes", "creneaux_horaires", "jours_fete"], fetchCreneaux);
 
   const openDetails = async (slot) => {
-      setSelectedSlot(slot); setDetailLoading(true); setShowDetailModal(true); setSearchTerm("");
-      try {
-          const { data, error } = await supabase.from("commandes").select("*").eq("creneau_id", slot.id).order("ticket_num", { ascending: true }).limit(1000);
-          if (error) throw error;
-          setSlotOrders(data || []);
-      } catch (err) { showNotification("Impossible de charger les détails", "error"); } finally { setDetailLoading(false); }
+    setSelectedSlot(slot);
+    setSlotOrders([]);
+    setSearchTerm("");
+    setDetailLoading(true);
+    setShowDetailModal(true);
+    try {
+      setSlotOrders((await ticketsDuCreneau(slot.id)).filter((c) => statutMetier(c) !== "annule"));
+    } catch {
+      showNotification("Les tickets du créneau n'ont pas pu être chargés.", "error");
+    } finally {
+      setDetailLoading(false);
+    }
   };
 
   const openModal = (creneau = null) => {
@@ -99,79 +126,97 @@ function CreneauxManager({ userRole }) {
       setShowDatesModal(true);
   };
 
-  // NOUVELLE FONCTION : Basculer l'état En ligne / Hors ligne
   const toggleOnlineStatus = async (slot) => {
-      try {
-          const newStatus = !slot.is_online;
-          const { error } = await supabase
-              .from("creneaux_horaires")
-              .update({ is_online: newStatus })
-              .eq("id", slot.id);
-              
-          if (error) throw error;
-          
-          showNotification(`Créneau de ${slot.heure_debut.slice(0,5)} passé ${newStatus ? 'EN LIGNE' : 'HORS LIGNE'}`, newStatus ? "success" : "info");
-          
-          // Mise à jour de l'affichage local sans avoir à recharger toute la page
-          if (selectedSlot && selectedSlot.id === slot.id) {
-              setSelectedSlot({ ...selectedSlot, is_online: newStatus });
-          }
-          fetchCreneaux();
-      } catch (err) {
-          showNotification("Erreur lors de la modification du statut en ligne", "error");
-      }
+    const enLigne = !slot.is_online;
+    try {
+      await exiger(supabase.from("creneaux_horaires").update({ is_online: enLigne }).eq("id", slot.id).select("id").single());
+      logAction("MODIFICATION", "CRENEAU", { creneau: slot.id, en_ligne: enLigne });
+      showNotification(`Créneau de ${heure(slot.heure_debut)} ${enLigne ? "visible" : "masqué"} sur le site.`, "success");
+      setSelectedSlot((actuel) => (actuel?.id === slot.id ? { ...actuel, is_online: enLigne } : actuel));
+      fetchCreneaux();
+    } catch {
+      showNotification("Le créneau n'a pas pu être modifié.", "error");
+    }
+  };
+
+  const ajouterJour = () => setEditJours((jours) => [...jours, { numero: Math.max(0, ...jours.map((j) => j.numero)) + 1, date_fete: "", nouveau: true }]);
+
+  const retirerJour = async (jour) => {
+    if (jour.nouveau) return setEditJours((jours) => jours.filter((j) => j !== jour));
+    const nombre = creneaux.filter((c) => c.date === jour.date_fete).length;
+    if (nombre > 0) return showNotification(`Supprimez d'abord les ${nombre} créneaux du jour ${jour.numero}.`, "error");
+    if (!window.confirm(`Supprimer le jour ${jour.numero} ?`)) return;
+    try {
+      await exiger(supabase.from("jours_fete").delete().eq("numero", jour.numero));
+      logAction("SUPPRESSION", "JOUR", { numero: jour.numero, date: jour.date_fete });
+      setEditJours((jours) => jours.filter((j) => j !== jour));
+      fetchCreneaux();
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
   };
 
   const handleSaveDates = async (e) => {
-      e.preventDefault();
-      try {
-          for (const jour of editJours) {
-              const original = joursConfig.find(j => j.numero === jour.numero);
-              if (original && original.date_fete !== jour.date_fete && jour.date_fete) {
-                  const { error: errJours } = await supabase.from("jours_fete").update({ date_fete: jour.date_fete }).eq("numero", jour.numero); 
-                  if (errJours) throw errJours;
-                  if (original.date_fete) {
-                      const { error: errCreneaux } = await supabase.from("creneaux_horaires").update({ date: jour.date_fete }).eq("date", original.date_fete);
-                      if (errCreneaux) throw errCreneaux;
-                  }
-              }
-          }
-          showNotification("Les dates ont été mises à jour !", "success");
-          setShowDatesModal(false); fetchCreneaux();
-      } catch (err) { showNotification("Erreur : " + err.message, "error"); }
+    e.preventDefault();
+    if (new Set(editJours.map((j) => j.date_fete)).size < editJours.length) return showNotification("Deux jours ne peuvent pas avoir la même date.", "error");
+    const lignes = (nouveau) => editJours.filter((j) => Boolean(j.nouveau) === nouveau).map(({ numero, date_fete }) => ({ numero, date_fete }));
+    try {
+      // Les jours existants et leurs créneaux bougent ensemble, ou pas du tout
+      if (lignes(false).length) await rpc("decaler_jours", { p_jours: lignes(false) });
+      if (lignes(true).length) {
+        await exiger(supabase.from("jours_fete").insert(lignes(true)));
+        logAction("CREATION", "JOUR", { jours: lignes(true) });
+      }
+      showNotification("Les dates sont à jour.", "success");
+      setShowDatesModal(false);
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
+    fetchCreneaux();
   };
 
   const handleSave = async (e) => {
     e.preventDefault();
-    if (!formData.date) return showNotification("Veuillez sélectionner un jour.", "error");
+    if (!formData.date) return showNotification("Choisissez un jour.", "error");
     if (formData.heure_debut >= formData.heure_fin) return showNotification("L'heure de fin doit être après l'heure de début.", "error");
     const payload = { ...formData, capacite_max: Number(formData.capacite_max) || 0 };
+    const vendus = creneaux.find((c) => c.id === editingId)?.remplissage ?? 0;
+    if (payload.capacite_max < vendus) return showNotification(`Ce créneau a déjà ${vendus} réservations : le quota ne peut pas être plus bas.`, "error");
     try {
-      if (editingId) { 
-          await supabase.from("creneaux_horaires").update(payload).eq("id", editingId); 
-          showNotification("Créneau mis à jour", "success"); 
-      } else { 
-          await supabase.from("creneaux_horaires").insert([payload]); 
-          showNotification("Créneau créé", "success"); 
-      }
-      setShowModal(false); fetchCreneaux();
-    } catch (error) { showNotification("Erreur : " + (error.message || "Impossible d'enregistrer"), "error"); }
+      const requete = editingId
+        ? supabase.from("creneaux_horaires").update(payload).eq("id", editingId)
+        : supabase.from("creneaux_horaires").insert([payload]);
+      await exiger(requete.select("id").single());
+      logAction(editingId ? "MODIFICATION" : "CREATION", "CRENEAU", payload);
+      showNotification(editingId ? "Créneau mis à jour." : "Créneau créé. Attribuez-lui maintenant des tickets.", "success");
+      setShowModal(false);
+      fetchCreneaux();
+    } catch (err) {
+      showNotification(err.code === "23505" ? "Un créneau existe déjà à cette heure." : err.message, "error");
+    }
   };
 
-  const handleDelete = async (id) => {
-      if(!window.confirm("Supprimer ce créneau ?")) return;
-      try {
-          await supabase.from("creneaux_horaires").delete().eq("id", id);
-          showNotification("Créneau supprimé", "success"); fetchCreneaux();
-      } catch(err) { showNotification("Impossible de supprimer (Commandes actives ?)", "error"); }
+  const handleDelete = async (creneau) => {
+    const stock = creneau.en_stock ? ` Ses ${creneau.en_stock} tickets libres seront retirés du stock.` : "";
+    if (!window.confirm(`Supprimer le créneau de ${heure(creneau.heure_debut)} ?${stock}`)) return;
+    try {
+      await rpc("supprimer_creneau", { p_creneau_id: creneau.id });
+      showNotification("Créneau supprimé.", "success");
+      fetchCreneaux();
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
   };
 
   const getStatusBadge = (cmd) => {
-      const total = cmd.montant_total_cents || 0;
-      const paye = cmd.montant_paye_cents || 0;
-      if (paye >= total && total > 0) return <span className="px-2 py-1 rounded bg-green-100 text-green-700 text-xs font-bold border border-green-200">Payé</span>;
-      if (paye > 0) return <span className="px-2 py-1 rounded bg-orange-100 text-orange-700 text-xs font-bold border border-orange-200">Acompte</span>;
-      return <span className="px-2 py-1 rounded bg-slate-100 text-slate-600 text-xs font-bold border border-slate-200">À Payer</span>;
+    const [texte, style] = {
+      libre: ["Libre", "bg-white text-slate-400 border-slate-200"],
+      bouclee: ["Bouclée", "bg-emerald-600 text-white border-emerald-600"],
+      paye: ["Payé", "bg-green-100 text-green-700 border-green-200"],
+      reserve: ["Acompte", "bg-orange-100 text-orange-700 border-orange-200"],
+      attente: ["À payer", "bg-slate-100 text-slate-600 border-slate-200"],
+    }[statutMetier(cmd)];
+    return <span className={`px-2 py-1 rounded text-xs font-bold border ${style}`}>{texte}</span>;
   };
 
   const filteredOrders = slotOrders.filter(o => 
@@ -179,7 +224,7 @@ function CreneauxManager({ userRole }) {
       (o.ticket_num || "").toString().includes(searchTerm)
   );
   
-  const getJourLabel = (dateStr) => { const j = joursConfig.find(jd => jd.date_fete === dateStr); return j ? `Jour ${j.numero}` : `Jour Inconnu`; };
+  const getJourLabel = (date) => nomDuJour(joursConfig, date);
   const handleCapacityChange = (e) => { const val = e.target.value; setFormData({ ...formData, capacite_max: val === '' ? '' : parseInt(val) }); };
 
   // ── Urgence : helpers ─────────────────────────────────────────────────────
@@ -212,9 +257,15 @@ function CreneauxManager({ userRole }) {
       showNotification("L'heure de fin doit être après l'heure de début.", "error"); return;
     }
     setUrgenceLoading(true);
-    const { data } = await supabase.from("creneaux_horaires").select("id").eq("date", urgenceForm.date).eq("heure_debut", urgenceForm.heure_debut);
-    setUrgenceLoading(false);
-    if (data && data.length > 0) {
+    let existants;
+    try {
+      existants = await exiger(supabase.from("creneaux_horaires").select("id").eq("date", urgenceForm.date).eq("heure_debut", urgenceForm.heure_debut));
+    } catch {
+      return showNotification("La vérification a échoué. Réessayez.", "error");
+    } finally {
+      setUrgenceLoading(false);
+    }
+    if (existants.length > 0) {
       setUrgenceSlotExists(true);
       showNotification("Un créneau avec cette date et heure de début existe déjà !", "error");
       return;
@@ -225,20 +276,20 @@ function CreneauxManager({ userRole }) {
 
   // Parsing + vérification des tickets saisis
   const handleAddUrgenceTickets = async () => {
-    const nums = urgenceTicketInput
-      .split(/[\s,;]+/)
-      .map(s => parseInt(s.trim()))
-      .filter(n => !isNaN(n) && n > 0 && !urgenceTickets.includes(n));
-    if (nums.length === 0) { setUrgenceTicketInput(""); return; }
-    const newList = [...urgenceTickets, ...nums];
-    setUrgenceTickets(newList);
-    setUrgenceTicketInput("");
+    const saisis = urgenceTicketInput.split(/[\s,;]+/).filter((n) => /^[1-9]\d*$/.test(n)).map(Number);
+    const liste = [...new Set([...urgenceTickets, ...saisis])];
+    if (liste.length === urgenceTickets.length) return setUrgenceTicketInput("");
     setUrgenceLoading(true);
-    const { data } = await supabase.from("commandes").select("ticket_num, statut, creneau_id").in("ticket_num", newList);
-    const map = {};
-    (data || []).forEach(t => { map[t.ticket_num] = { statut: t.statut, creneau_id: t.creneau_id }; });
-    setUrgenceTicketsStatus(map);
-    setUrgenceLoading(false);
+    try {
+      const existants = await exiger(supabase.from("commandes").select("ticket_num, statut, creneau_id").in("ticket_num", liste).not("statut", "in", "(annule,annulee)"));
+      setUrgenceTicketsStatus(Object.fromEntries(existants.map((t) => [t.ticket_num, t])));
+      setUrgenceTickets(liste);
+      setUrgenceTicketInput("");
+    } catch {
+      showNotification("Les tickets n'ont pas pu être vérifiés. Réessayez.", "error");
+    } finally {
+      setUrgenceLoading(false);
+    }
   };
 
   // Création finale
@@ -252,31 +303,25 @@ function CreneauxManager({ userRole }) {
     }
     setUrgenceLoading(true);
     try {
-      const { data: newSlot, error: errSlot } = await supabase
-        .from("creneaux_horaires")
-        .insert([{ date: urgenceForm.date, heure_debut: urgenceForm.heure_debut, heure_fin: urgenceForm.heure_fin, capacite_max: Number(urgenceForm.capacite_max), is_online: urgenceForm.is_online }])
-        .select().single();
-      if (errSlot) throw errSlot;
-
-      const libreNums = urgenceTickets.filter(num => !urgenceTicketsStatus[num]);
-      const stockNums = urgenceTickets.filter(num => urgenceTicketsStatus[num]?.statut === 'disponible');
-
-      if (libreNums.length > 0) {
-        const { error: e1 } = await supabase.rpc("assigner_liste_tickets", { p_ticket_nums: libreNums, p_creneau_id: newSlot.id });
-        if (e1) throw e1;
+      const creneau = await exiger(supabase.from("creneaux_horaires")
+        .insert([{ ...urgenceForm, capacite_max: Number(urgenceForm.capacite_max) }]).select().single());
+      try {
+        const nouveaux = urgenceTickets.filter((n) => !urgenceTicketsStatus[n]);
+        const deplaces = urgenceTickets.filter((n) => urgenceTicketsStatus[n]);
+        if (nouveaux.length) await rpc("assigner_liste_tickets", { p_ticket_nums: nouveaux, p_creneau_id: creneau.id });
+        if (deplaces.length) await rpc("deplacer_stock", { p_ticket_nums: deplaces, p_creneau_id: creneau.id });
+        logAction("CREATION_URGENCE", "CRENEAU", { date: urgenceForm.date, heure: urgenceForm.heure_debut, nouveaux: nouveaux.length, deplaces: deplaces.length });
+        showNotification(`Créneau créé avec ${urgenceTickets.length} ticket(s).`, "success");
+        setShowUrgenceModal(false);
+        resetUrgenceModal();
+      } catch (err) {
+        // Un ticket a été pris entre-temps : le créneau reste, il suffit de lui attribuer d'autres tickets
+        showNotification(`Le créneau est créé, mais des tickets manquent : ${err.message} Complétez-le dans l'onglet Stock.`, "error");
+        setShowUrgenceModal(false);
       }
-      if (stockNums.length > 0) {
-        const { error: e2 } = await supabase.from("commandes").update({ creneau_id: newSlot.id }).in("ticket_num", stockNums).eq("statut", "disponible");
-        if (e2) throw e2;
-      }
-
-      logAction('CREATION_URGENCE', 'CRENEAU', { date: urgenceForm.date, heure: urgenceForm.heure_debut, tickets_libres: libreNums.length, tickets_deplaces: stockNums.length });
-      showNotification(`Créneau d'urgence créé ! ${libreNums.length} nouveau(x) + ${stockNums.length} déplacé(s).`, "success");
-      setShowUrgenceModal(false);
-      resetUrgenceModal();
       fetchCreneaux();
     } catch (err) {
-      showNotification("Erreur : " + err.message, "error");
+      showNotification(err.message, "error");
     } finally {
       setUrgenceLoading(false);
     }
@@ -310,7 +355,7 @@ function CreneauxManager({ userRole }) {
 
       <div className="flex flex-col sm:flex-row justify-between items-center gap-4 print:hidden">
           <button onClick={openDatesModal} className="w-full sm:w-auto px-5 py-3 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-700 rounded-xl font-bold shadow-sm flex items-center justify-center gap-2 transition-all">
-              <FiSettings className="text-xl text-slate-400" /> Modifier la date des jours
+              <FiSettings className="text-xl text-slate-400" /> Jours et dates
           </button>
 
           <div className="flex items-center gap-3">
@@ -348,16 +393,17 @@ function CreneauxManager({ userRole }) {
 
                     <div className="p-6 flex-1">
                         <div className="mb-2 text-xs font-bold uppercase text-slate-400 flex items-center gap-1"><FiCalendar /> {getJourLabel(c.date)}</div>
-                        <div className="flex justify-between items-start mb-4"><h3 className="text-2xl font-black text-slate-800 dark:text-white tracking-tight">{c.heure_debut.slice(0,5)} <span className="text-slate-300 mx-1 font-light">à</span> {c.heure_fin.slice(0,5)}</h3></div>
+                        <div className="flex justify-between items-start mb-4"><h3 className="text-2xl font-black text-slate-800 dark:text-white tracking-tight">{heure(c.heure_debut)} <span className="text-slate-300 mx-1 font-light">à</span> {heure(c.heure_fin)}</h3></div>
                         <div className="space-y-3">
                             <div className="flex justify-between items-end">
-                                <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 text-sm font-medium"><FiUsers className="text-lg"/> Occupé</div>
+                                <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400 text-sm font-medium"><FiUsers className="text-lg"/> Réservés</div>
                                 <div className="text-right">
                                     <span className="text-2xl font-black text-slate-900 dark:text-white">{c.remplissage}</span>
                                     <span className="text-sm text-slate-400 font-bold"> / {c.capacite_max}</span>
                                 </div>
                             </div>
                             <div className="h-3 w-full bg-slate-100 dark:bg-slate-700 rounded-full overflow-hidden p-0.5"><div className={`h-full rounded-full ${statusColor} shadow-sm transition-all duration-1000 ease-out`} style={{ width: `${percent}%` }}></div></div>
+                            <p className={`text-xs font-bold ${c.en_stock ? "text-slate-500" : "text-red-600"}`}>{c.en_stock ? `${c.en_stock} ticket(s) en vente` : "Aucun ticket en vente"}</p>
                         </div>
                     </div>
                     <div className="p-4 bg-slate-50 dark:bg-slate-900/50 border-t border-slate-100 dark:border-slate-700 flex justify-between items-center">
@@ -373,7 +419,7 @@ function CreneauxManager({ userRole }) {
                         </div>
                         <div className="flex gap-2">
                             <button onClick={() => openModal(c)} className="p-2 text-slate-400 hover:text-emerald-600 transition-colors"><FiEdit3 /></button>
-                            <button onClick={() => handleDelete(c.id)} className="p-2 text-slate-400 hover:text-red-600 transition-colors"><FiTrash2 /></button>
+                            <button onClick={() => handleDelete(c)} className="p-2 text-slate-400 hover:text-red-600 transition-colors"><FiTrash2 /></button>
                         </div>
                     </div>
                 </div>
@@ -391,13 +437,15 @@ function CreneauxManager({ userRole }) {
                 <form onSubmit={handleSaveDates} className="p-6 space-y-6">
                     <p className="text-sm text-slate-500 dark:text-slate-400 font-medium">Modifiez les dates. Tous les créneaux existants s'adapteront automatiquement.</p>
                     <div className="space-y-4 max-h-60 overflow-y-auto pr-2">
-                        {editJours.map((jour, index) => (
-                            <div key={index} className="space-y-2">
-                                <label className="text-xs font-bold text-slate-500 uppercase flex items-center gap-2"><FiCalendar /> Jour {jour.numero}</label>
-                                <input type="date" required value={jour.date_fete} onChange={e => { const newJours = [...editJours]; newJours[index].date_fete = e.target.value; setEditJours(newJours); }} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500" />
+                        {editJours.map((jour) => (
+                            <div key={jour.numero} className="space-y-2">
+                                <div className="flex justify-between"><label htmlFor={`jour-${jour.numero}`} className="text-xs font-bold text-slate-500 uppercase flex items-center gap-2"><FiCalendar /> Jour {jour.numero}</label>
+                                <button type="button" aria-label={`Supprimer le jour ${jour.numero}`} onClick={() => retirerJour(jour)} className="text-slate-400 hover:text-red-600"><FiTrash2 /></button></div>
+                                <input id={`jour-${jour.numero}`} type="date" required value={jour.date_fete ?? ""} onChange={(e) => setEditJours(editJours.map((j) => (j === jour ? { ...j, date_fete: e.target.value } : j)))} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500" />
                             </div>
                         ))}
                     </div>
+                    <button type="button" onClick={ajouterJour} className="w-full py-2.5 rounded-xl border-2 border-dashed border-slate-300 font-bold text-slate-500 hover:text-emerald-600 flex items-center justify-center gap-2"><FiPlus /> Ajouter un jour</button>
                     <div className="pt-4 border-t border-slate-100 dark:border-slate-700 flex gap-3">
                         <button type="button" onClick={() => setShowDatesModal(false)} className="flex-1 py-3 text-slate-500 font-bold hover:bg-slate-50 dark:hover:bg-slate-700 rounded-xl transition-colors">Annuler</button>
                         <button type="submit" className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl shadow-lg shadow-emerald-500/30">Mettre à jour</button>
@@ -420,7 +468,7 @@ function CreneauxManager({ userRole }) {
                         <select required value={formData.date} onChange={e => setFormData({...formData, date: e.target.value})} className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 font-bold text-slate-800 dark:text-white outline-none focus:ring-2 focus:ring-emerald-500">
                             <option value="" disabled>Choisir un jour</option>
                             {joursConfig.map(j => (
-                                <option key={j.numero} value={j.date_fete}>Jour {j.numero} ({new Date(j.date_fete).toLocaleDateString('fr-FR')})</option>
+                                <option key={j.numero} value={j.date_fete}>Jour {j.numero} ({formatJour(j.date_fete)})</option>
                             ))}
                         </select>
                     </div>
@@ -506,7 +554,7 @@ function CreneauxManager({ userRole }) {
                     <option value="" disabled>Choisir un jour</option>
                     {joursConfig.map(j => (
                       <option key={j.numero} value={j.date_fete}>
-                        Jour {j.numero} — {new Date(j.date_fete + 'T00:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })}
+                        Jour {j.numero} — {formatJour(j.date_fete)}
                       </option>
                     ))}
                   </select>
@@ -673,15 +721,11 @@ function CreneauxManager({ userRole }) {
                               <span className="text-sm bg-emerald-500/30 text-emerald-300 px-3 py-1 rounded-full ml-2 border border-emerald-500/50">{filteredOrders.length} tickets</span>
                           </h2>
                           <div className="flex items-center gap-4">
-                              <p className="text-slate-400 font-mono text-lg">{getJourLabel(selectedSlot.date)} • {selectedSlot.heure_debut.slice(0,5)} - {selectedSlot.heure_fin.slice(0,5)}</p>
+                              <p className="text-slate-400 font-mono text-lg">{getJourLabel(selectedSlot.date)} • {heure(selectedSlot.heure_debut)} - {heure(selectedSlot.heure_fin)}</p>
                               {/* BOUTON ON/OFF DANS LA MODALE DE DETAILS */}
                               <button onClick={() => toggleOnlineStatus(selectedSlot)} className={`text-xs px-2 py-1 rounded font-bold flex items-center gap-1 border transition-colors ${selectedSlot.is_online ? 'bg-blue-900/50 text-blue-300 border-blue-500' : 'bg-slate-800 text-slate-400 border-slate-600'}`}>
                                   {selectedSlot.is_online ? <FiGlobe /> : <FiEyeOff />} {selectedSlot.is_online ? "En ligne" : "Hors ligne"}
                               </button>
-                          </div>
-                          <div className="bg-slate-800/80 border border-slate-700 px-3 py-1.5 rounded-lg inline-flex items-center gap-2 text-xs font-mono mt-1">
-                              <span className="text-slate-400">ID Base de données :</span>
-                              <span className="text-emerald-400 font-bold select-all cursor-copy" title="Cliquer pour sélectionner">{selectedSlot.id}</span>
                           </div>
                       </div>
                       <div className="flex gap-3">
@@ -705,7 +749,7 @@ function CreneauxManager({ userRole }) {
                                   {filteredOrders.map(order => (
                                       <tr key={order.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/50 print:hover:bg-transparent">
                                           <td className="p-4 print:p-2 font-mono font-bold text-emerald-600 print:text-black">#{order.ticket_num}</td>
-                                          <td className="p-4 print:p-2 font-bold text-slate-800 dark:text-white print:text-black">{order.contact_last_name || "En stock libre"} {order.contact_first_name || ""}</td>
+                                          <td className="p-4 print:p-2 font-bold text-slate-800 dark:text-white print:text-black">{order.contact_last_name || "Libre"} {order.contact_first_name || ""}</td>
                                           <td className="p-4 print:p-2 text-slate-500 flex items-center gap-2 print:text-black"><FiPhone className="print:hidden"/> {order.contact_phone || "-"}</td>
                                           <td className="p-4 print:p-2 text-center">{getStatusBadge(order)}</td>
                                           <td className="hidden print:table-cell border-l border-black"></td>
@@ -742,87 +786,41 @@ function StockManager() {
   const [allTicketsStatus, setAllTicketsStatus] = useState({});
   const [selectedForAdd, setSelectedForAdd] = useState([]);
   const [selectedForRetrait, setSelectedForRetrait] = useState([]);
-  const [loadingGrid, setLoadingGrid] = useState(false);
 
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [detailTickets, setDetailTickets] = useState([]); 
   const [selectedTicketInfo, setSelectedTicketInfo] = useState(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
 
-  useEffect(() => {
+  const loadData = useCallback(async () => {
+    try {
+      const [jours, slots, tickets] = await Promise.all([
+        chargerJours(),
+        chargerCreneaux(),
+        toutCharger(() => supabase.from("commandes").select("ticket_num, creneau_id, statut").not("statut", "in", "(annule,annulee)").order("ticket_num").order("id")),
+      ]);
+      setJoursConfig(jours);
+      setCreneaux(slots);
+      setAllTicketsStatus(Object.fromEntries(tickets.map((t) => [t.ticket_num, t])));
+      const stock = {};
+      for (const t of tickets) if (t.statut === "disponible") (stock[t.creneau_id] ??= []).push(t.ticket_num);
+      setTicketsDispo(stock);
+      if (showDetailModal && selectedSlotId) setDetailTickets(await ticketsDuCreneau(selectedSlotId));
+    } catch {
+      showNotification("Le stock n'a pas pu être chargé.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [selectedSlotId, showDetailModal, showNotification]);
+  useTempsReel("stock-live", ["commandes"], loadData);
+
+  function openGrid(slotId, retrait) {
+    setSelectedSlotId(slotId);
+    setIsRetraitMode(retrait);
+    setSelectedForAdd([]);
+    setSelectedForRetrait([]);
+    setShowModal(true);
     loadData();
-    const sub = supabase.channel('stock_realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'commandes' }, () => {
-        loadData();
-        if (showDetailModal && selectedSlotId) fetchSlotDetails(selectedSlotId);
-        if (showModal) fetchAllTicketsStatus();
-      })
-      .subscribe();
-    return () => { supabase.removeChannel(sub); };
-  }, [showDetailModal, showModal, selectedSlotId]);
-
-  async function loadData() {
-    try {
-      const { data: jours } = await supabase.from("jours_fete").select("*");
-      setJoursConfig(jours || []);
-
-      const { data: slots } = await supabase.from("creneaux_horaires").select("*").order("date", { ascending: true }).order("heure_debut", { ascending: true });
-      setCreneaux(slots || []);
-
-      let allTickets = [];
-      let fetchMore = true;
-      let step = 0;
-      
-      while (fetchMore) {
-          const { data, error } = await supabase.from("commandes").select("ticket_num, creneau_id").eq("statut", "disponible").range(step * 1000, (step + 1) * 1000 - 1);
-          if (error) break;
-          if (data && data.length > 0) {
-              allTickets = [...allTickets, ...data];
-              step++;
-              if (data.length < 1000) fetchMore = false;
-          } else { fetchMore = false; }
-      }
-
-      const mapping = {};
-      allTickets.forEach(t => {
-        if (!mapping[t.creneau_id]) mapping[t.creneau_id] = [];
-        mapping[t.creneau_id].push(t.ticket_num);
-      });
-      setTicketsDispo(mapping);
-    } catch (err) { console.error(err); } finally { setLoading(false); }
-  }
-
-  async function openGridModal(slotId) {
-    setSelectedSlotId(slotId); setIsRetraitMode(false); setShowModal(true);
-    setSelectedForAdd([]); setSelectedForRetrait([]); fetchAllTicketsStatus();
-  }
-
-  async function openGridRetraitModal(slotId) {
-    setSelectedSlotId(slotId); setIsRetraitMode(true); setShowModal(true);
-    setSelectedForAdd([]); setSelectedForRetrait([]); fetchAllTicketsStatus();
-  }
-
-  async function fetchAllTicketsStatus() {
-    setLoadingGrid(true);
-    try {
-        let allData = [];
-        let fetchMore = true;
-        let step = 0;
-        
-        while (fetchMore) {
-            const { data, error } = await supabase.from("commandes").select("ticket_num, statut, creneau_id").range(step * 1000, (step + 1) * 1000 - 1);
-            if (error) throw error;
-            if (data && data.length > 0) {
-                allData = [...allData, ...data];
-                step++;
-                if (data.length < 1000) fetchMore = false;
-            } else { fetchMore = false; }
-        }
-
-        const statusMap = {};
-        allData.forEach(t => { statusMap[t.ticket_num] = { statut: t.statut, creneau_id: t.creneau_id }; });
-        setAllTicketsStatus(statusMap);
-    } catch (err) { showNotification("Erreur chargement grille", "error"); } finally { setLoadingGrid(false); }
   }
 
   const getTicketState = (num) => {
@@ -830,9 +828,9 @@ function StockManager() {
       if (!isRetraitMode && selectedForAdd.includes(num)) return 'selected';
       const info = allTicketsStatus[num];
       if (!info) return 'free';
-      if (['acompte_paye', 'validee', 'paye', 'terminee', 'paye_integralement', 'en_attente', 'bouclee'].includes(info.statut)) return 'sold';
-      if (info.statut === 'disponible') return 'stock';
-      return 'sold';
+      if (info.statut !== 'disponible') return 'sold';
+      // En retrait, seuls les tickets du créneau choisi sont proposés
+      return isRetraitMode && info.creneau_id !== selectedSlotId ? 'sold' : 'stock';
   };
 
   const handleTicketClick = (num) => {
@@ -848,73 +846,80 @@ function StockManager() {
       }
   };
 
+  const selectionnerTout = () => {
+    if (isRetraitMode) setSelectedForRetrait(gridNumbers.filter((n) => ["stock", "selected_retrait"].includes(getTicketState(n))));
+    else setSelectedForAdd(gridNumbers.filter((n) => ["free", "selected"].includes(getTicketState(n))));
+  };
+
   async function confirmGridAdd() {
-    if (selectedForAdd.length === 0) return;
     try {
-        const { error } = await supabase.rpc("assigner_liste_tickets", { p_ticket_nums: selectedForAdd, p_creneau_id: selectedSlotId });
-        if (error) throw error;
-        logAction('AJOUT', 'STOCK', { quantite: selectedForAdd.length, creneau: selectedSlotId, methode: 'grille_visuelle' });
-        showNotification(`${selectedForAdd.length} tickets ajoutés au stock !`, "success");
-        setShowModal(false); loadData();
-    } catch (err) { showNotification("Erreur: " + err.message, "error"); }
+      await rpc("assigner_liste_tickets", { p_ticket_nums: selectedForAdd, p_creneau_id: selectedSlotId });
+      showNotification(`${selectedForAdd.length} tickets mis en vente.`, "success");
+      setShowModal(false);
+      loadData();
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
   }
 
   async function confirmGridRetrait() {
-    if (selectedForRetrait.length === 0) return;
-    if (!window.confirm(`Retirer ${selectedForRetrait.length} ticket(s) du stock ?\n\nCes tickets n° : ${selectedForRetrait.sort((a,b)=>a-b).join(', ')}\n\nCette action est irréversible.`)) return;
+    if (!window.confirm(`Retirer ${selectedForRetrait.length} ticket(s) de la vente ?`)) return;
+    let retires = 0;
     try {
-        for (const ticketNum of selectedForRetrait) {
-            const { error } = await supabase.rpc("retirer_ticket_stock", { p_ticket_num: ticketNum });
-            if (error) throw error;
-        }
-        logAction('RETRAIT', 'STOCK', { quantite: selectedForRetrait.length, tickets: selectedForRetrait, methode: 'grille_retrait' });
-        showNotification(`${selectedForRetrait.length} ticket(s) retirés du stock.`, "success");
-        setShowModal(false); setIsRetraitMode(false); setSelectedForRetrait([]);
-        loadData();
-    } catch (err) { showNotification("Erreur: " + err.message, "error"); }
+      for (const numero of selectedForRetrait) {
+        await rpc("retirer_ticket_stock", { p_ticket_num: numero });
+        retires++;
+      }
+      showNotification(`${retires} ticket(s) retirés.`, "success");
+      setShowModal(false);
+    } catch (err) {
+      showNotification(`${retires} ticket(s) retirés, puis : ${err.message}`, "error");
+      setSelectedForRetrait([]);
+    }
+    loadData();
   }
 
   async function openDetailModal(slotId) {
-    setSelectedSlotId(slotId); setShowDetailModal(true); setSelectedTicketInfo(null); fetchSlotDetails(slotId);
-  }
-
-  async function fetchSlotDetails(slotId) {
+    setSelectedSlotId(slotId);
+    setSelectedTicketInfo(null);
+    setDetailTickets([]);
+    setShowDetailModal(true);
     setLoadingDetails(true);
     try {
-        const { data, error } = await supabase.from("commandes").select("*").eq("creneau_id", slotId).order("ticket_num", { ascending: true }).limit(1000);
-        if (error) throw error;
-        setDetailTickets(data || []);
-    } catch (err) { showNotification("Erreur chargement détails", "error"); } finally { setLoadingDetails(false); }
+      setDetailTickets(await ticketsDuCreneau(slotId));
+    } catch {
+      showNotification("Les tickets n'ont pas pu être chargés.", "error");
+    } finally {
+      setLoadingDetails(false);
+    }
   }
 
   async function handleAddTicket(creneauId) {
-    const numTicket = inputs[creneauId];
-    if (!numTicket) return;
+    const numero = Number(inputs[creneauId]);
+    if (!Number.isInteger(numero) || numero <= 0) return showNotification("Numéro de ticket invalide.", "error");
     try {
-      const { error } = await supabase.rpc("assigner_ticket_stock", { p_ticket_num: parseInt(numTicket), p_creneau_id: creneauId });
-      if (error) throw error;
-      logAction('AJOUT', 'STOCK', { ticket: parseInt(numTicket), creneau: creneauId });
-      showNotification(`Ticket #${numTicket} ajouté !`, "success");
-      setInputs(prev => ({ ...prev, [creneauId]: "" })); loadData();
-    } catch (err) { showNotification(err.message, "error"); }
-  }
-
-  async function removeTicket(ticketNum) {
-    if (!window.confirm(`Retirer le ticket #${ticketNum} du stock ?`)) return;
-    try {
-      const { error } = await supabase.rpc("retirer_ticket_stock", { p_ticket_num: ticketNum });
-      if (error) throw error;
-      logAction('RETRAIT', 'STOCK', { ticket: ticketNum });
-      showNotification("Ticket retiré.", "info");
+      await rpc("assigner_ticket_stock", { p_ticket_num: numero, p_creneau_id: creneauId });
+      showNotification(`Ticket #${numero} mis en vente.`, "success");
+      setInputs((prev) => ({ ...prev, [creneauId]: "" }));
       loadData();
-      if(showDetailModal) fetchSlotDetails(selectedSlotId);
-    } catch (err) { showNotification(err.message, "error"); }
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
   }
 
-  const getJourLabel = (dateStr) => {
-    const j = joursConfig.find(jd => jd.date_fete === dateStr);
-    return j ? `JOUR ${j.numero}` : `JOUR INCONNU`;
-  };
+  async function removeTicket(numero) {
+    if (!window.confirm(`Retirer le ticket #${numero} de la vente ?`)) return;
+    try {
+      await rpc("retirer_ticket_stock", { p_ticket_num: numero });
+      showNotification("Ticket retiré.", "success");
+      setSelectedTicketInfo(null);
+      loadData();
+    } catch (err) {
+      showNotification(err.message, "error");
+    }
+  }
+
+  const getJourLabel = (date) => nomDuJour(joursConfig, date).toUpperCase();
 
   const groupedCreneaux = creneaux.reduce((acc, curr) => {
     const label = getJourLabel(curr.date);
@@ -925,13 +930,13 @@ function StockManager() {
 
   const getStatusColor = (statut) => {
       if (statut === 'disponible') return "bg-green-100 text-green-700 border-green-200";
-      if (['acompte_paye', 'validee', 'paye', 'terminee'].includes(statut)) return "bg-orange-100 text-orange-700 border-orange-200";
+      if (!['annule', 'annulee'].includes(statut)) return "bg-orange-100 text-orange-700 border-orange-200";
       return "bg-slate-100 text-slate-500 border-slate-200";
   };
 
   const gridNumbers = [];
   if (showModal) {
-      for (let i = gridRange.start; i <= gridRange.end; i++) {
+      for (let i = gridRange.start; i <= Math.min(gridRange.end, gridRange.start + 2999); i++) {
           gridNumbers.push(i);
       }
   }
@@ -967,8 +972,8 @@ function StockManager() {
                       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                         <div className="flex items-center gap-4">
                           <div className="bg-slate-100 dark:bg-slate-700 p-3 rounded-xl text-center min-w-[80px]">
-                            <div className="text-lg font-bold text-slate-800 dark:text-white">{slot.heure_debut.slice(0, 5)}</div>
-                            <div className="text-xs text-slate-500">{slot.heure_fin.slice(0, 5)}</div>
+                            <div className="text-lg font-bold text-slate-800 dark:text-white">{heure(slot.heure_debut)}</div>
+                            <div className="text-xs text-slate-500">{heure(slot.heure_fin)}</div>
                           </div>
                           <div>
                             <div className="text-sm font-medium text-slate-500">Tickets disponibles (en stock libre)</div>
@@ -983,8 +988,8 @@ function StockManager() {
                             <button onClick={() => handleAddTicket(slot.id)} className="absolute right-1 top-1 bottom-1 px-2 bg-blue-100 text-blue-700 rounded-lg hover:bg-blue-200 flex items-center justify-center transition-colors"><FiPlus /></button>
                           </div>
                           <div className="h-8 w-px bg-slate-200 dark:bg-slate-700 mx-2"></div>
-                          <button onClick={() => openGridModal(slot.id)} className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all text-sm"><FiGrid className="text-lg" /> Sélection Grille</button>
-                          <button onClick={() => openGridRetraitModal(slot.id)} className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-red-500/20 transition-all text-sm"><FiXCircle className="text-lg" /> Retrait</button>
+                          <button onClick={() => openGrid(slot.id, false)} className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-blue-500/20 transition-all text-sm"><FiGrid className="text-lg" /> Sélection Grille</button>
+                          <button onClick={() => openGrid(slot.id, true)} className="flex items-center gap-2 bg-red-600 hover:bg-red-700 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-red-500/20 transition-all text-sm"><FiXCircle className="text-lg" /> Retrait</button>
                           <button onClick={() => openDetailModal(slot.id)} className="flex items-center gap-2 bg-slate-800 hover:bg-slate-900 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg transition-all text-sm"><FiEye className="text-lg" /> Détails</button>
                         </div>
                       </div>
@@ -997,7 +1002,6 @@ function StockManager() {
         </div>
       )}
 
-      {/* Les modals Grid et Detail de StockManager restent identiques */}
       {showModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/90 backdrop-blur-sm animate-fade-in">
             <div className="bg-white dark:bg-slate-800 w-full max-w-5xl h-[90vh] rounded-3xl shadow-2xl overflow-hidden flex flex-col border border-slate-200 dark:border-slate-700">
@@ -1019,12 +1023,13 @@ function StockManager() {
                 </div>
 
                 {/* Légende */}
-                <div className="px-6 py-2 bg-slate-50 dark:bg-slate-900/30 border-b border-slate-200 dark:border-slate-700 flex flex-wrap gap-4 text-xs font-bold shrink-0">
+                <div className="px-6 py-2 bg-slate-50 dark:bg-slate-900/30 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-4 text-xs font-bold shrink-0">
+                  <button onClick={selectionnerTout} className="px-3 py-1.5 rounded-lg bg-slate-800 text-white">Sélectionner toute la plage</button>
                   {isRetraitMode ? (
                     <>
-                      <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-green-400 border border-green-500 inline-block"></span> Libre (sélectionnable)</span>
+                      <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-green-400 border border-green-500 inline-block"></span> En vente sur ce créneau</span>
                       <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-red-500 border border-red-600 inline-block"></span> Sélectionné pour retrait</span>
-                      <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-slate-300 border border-slate-400 inline-block"></span> Vendu / Réservé (bloqué)</span>
+                      <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-slate-300 border border-slate-400 inline-block"></span> Réservé ou autre créneau</span>
                       <span className="flex items-center gap-1.5"><span className="w-4 h-4 rounded bg-white border border-slate-200 inline-block"></span> N° inexistant</span>
                     </>
                   ) : (
@@ -1038,7 +1043,7 @@ function StockManager() {
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-6 bg-slate-50 dark:bg-slate-900/50">
-                    {loadingGrid ? <div className="flex h-full items-center justify-center"><div className="animate-spin text-4xl text-blue-500"><FiGrid/></div></div> : (
+                    {loading ? <div className="flex h-full items-center justify-center"><div className="animate-spin text-4xl text-blue-500"><FiGrid/></div></div> : (
                         <div className="grid grid-cols-5 sm:grid-cols-8 md:grid-cols-10 lg:grid-cols-12 gap-3">
                             {gridNumbers.map(num => {
                                 const state = getTicketState(num);
@@ -1088,9 +1093,9 @@ function StockManager() {
                         {loadingDetails ? <div className="text-center py-4"><FiLayers className="animate-spin mx-auto text-slate-400 text-2xl"/></div> : 
                          detailTickets.length === 0 ? <p className="text-center text-slate-400 italic mt-4 font-medium">Aucun ticket.</p> :
                          detailTickets.map(t => (
-                            <button key={t.ticket_num} onClick={() => setSelectedTicketInfo(t)} className={`w-full text-left p-4 rounded-xl border-2 transition-all flex justify-between items-center ${selectedTicketInfo?.ticket_num === t.ticket_num ? "bg-white dark:bg-slate-700 border-blue-500 shadow-md ring-2 ring-blue-500/20" : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:border-blue-300"}`}>
+                            <button key={t.id} onClick={() => setSelectedTicketInfo(t)} className={`w-full text-left p-4 rounded-xl border-2 transition-all flex justify-between items-center ${selectedTicketInfo?.id === t.id ? "bg-white dark:bg-slate-700 border-blue-500 shadow-md ring-2 ring-blue-500/20" : "bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 hover:border-blue-300"}`}>
                                 <span className="font-mono font-black text-xl text-slate-700 dark:text-slate-200">#{t.ticket_num}</span>
-                                <span className={`text-[10px] uppercase font-bold px-2 py-1 rounded border ${getStatusColor(t.statut)}`}>{t.statut === 'disponible' ? 'Libre' : 'Réservé'}</span>
+                                <span className={`text-[10px] uppercase font-bold px-2 py-1 rounded border ${getStatusColor(t.statut)}`}>{t.statut === 'disponible' ? 'Libre' : statutMetier(t) === 'annule' ? 'Annulé' : 'Réservé'}</span>
                             </button>
                         ))}
                     </div>
