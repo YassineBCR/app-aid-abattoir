@@ -70,6 +70,8 @@ alter table public.commandes add column if not exists stripe_ref          text;
 -- Suivi du jour J et date réelle de réservation (created_at est la date de mise en stock)
 alter table public.commandes add column if not exists reserve_le          timestamptz;
 alter table public.commandes add column if not exists etape               text;
+-- Moyens de paiement utilisés, tenus à jour depuis la comptabilité pour filtrer le registre
+alter table public.commandes add column if not exists sources_paiement    text[] not null default '{}';
 alter table public.commandes add column if not exists etape_le            timestamptz;
 alter table public.commandes add column if not exists etape_par           text;
 alter table public.commandes add column if not exists rappel_envoye_le    timestamptz;
@@ -393,7 +395,10 @@ begin
       case when tg_op <> 'DELETE' then new.commande_id end], null)
   loop
     update public.commandes c
-    set montant_paye_cents = (select coalesce(sum(m.montant_cents), 0) from public.comptabilite m where m.commande_id = v_id)
+    set (montant_paye_cents, sources_paiement) = (
+      select coalesce(sum(m.montant_cents), 0),
+             coalesce(array_agg(distinct m.moyen_paiement) filter (where m.type_mouvement = 'encaissement'), '{}')
+      from public.comptabilite m where m.commande_id = v_id)
     where c.id = v_id;
   end loop;
   return null;
@@ -401,6 +406,11 @@ end $$;
 drop trigger if exists trg_sync_commande_montant_paye on public.comptabilite;
 create trigger trg_sync_commande_montant_paye after insert or update or delete on public.comptabilite
   for each row execute function public.sync_commande_montant_paye();
+
+update public.commandes c set sources_paiement = s.sources
+from (select commande_id, array_agg(distinct moyen_paiement) as sources from public.comptabilite
+      where type_mouvement = 'encaissement' and commande_id is not null group by commande_id) s
+where s.commande_id = c.id and c.sources_paiement is distinct from s.sources;
 
 -- Rattrapage : montants et statuts des dossiers qui ont un historique de paiement
 update public.commandes c
@@ -541,7 +551,7 @@ returns void language sql security definer set search_path = public, pg_temp as 
     statut = 'disponible', client_id = null, panier_id = null, expire_le = null, reserve_le = null,
     contact_first_name = null, contact_last_name = null, contact_phone = null, contact_email = null,
     sacrifice_name = null, categorie = null, montant_total_cents = 0, montant_paye_cents = 0, acompte_cents = 0,
-    numero_boucle = null, note_interne = null, stripe_ref = null, etape = null, etape_le = null, etape_par = null,
+    sources_paiement = '{}', numero_boucle = null, note_interne = null, stripe_ref = null, etape = null, etape_le = null, etape_par = null,
     rappel_envoye_le = null, billet_envoye_le = null
   where id = any (p_ids);
 $$;

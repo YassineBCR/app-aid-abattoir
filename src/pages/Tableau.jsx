@@ -1,5 +1,8 @@
-import { useEffect, useState, useMemo } from "react";
-import { supabase } from "../lib/supabase";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { exiger, rpc, supabase, toutCharger } from "../lib/supabase";
+import { appelerApi } from "../lib/api";
+import { logAction } from "../lib/journal";
+import { calculerFinances, dateLocale, enCentimes, filtreRecherche, heure, montant, nomDuCreneau, nomDuJour, statutMetier, STATUTS_BASE, telecharger } from "../lib/outils";
 import {
   FiList, FiSearch, FiDownload, FiCheckCircle, FiClock, FiCreditCard,
   FiAlertCircle, FiTag, FiUser, FiPhone, FiMail, FiCalendar, FiDollarSign, FiX, FiFileText, FiArrowRight, FiLink,
@@ -7,9 +10,6 @@ import {
   FiArrowUp, FiArrowDown, FiGlobe, FiSliders, FiEdit3, FiRotateCcw, FiRepeat
 } from "react-icons/fi";
 import { useNotification } from "../contexts/NotificationContext";
-import { logAction } from "../lib/logger"; 
-import ExcelJS from 'exceljs';
-import { saveAs } from 'file-saver';
 
 // ─── Constantes de statut ─────────────────────────────────────────────────────
 const STATUT_OPTIONS = [
@@ -37,285 +37,332 @@ const SORT_OPTIONS = [
   { value: "contact_last_name", label: "Nom client" },
 ];
 
-function getStatutMetier(cmd) {
-  if (cmd.statut === "annule" || cmd.statut === "annulee") return "annule";
-  if (cmd.statut === "bouclee") return "bouclee";
-  const dejaPaye = (Number(cmd.montant_paye_cents) || 0) / 100;
-  const total    = (Number(cmd.montant_total_cents) || 0) / 100;
-  const reste    = Math.max(0, total - dejaPaye);
-  if (reste <= 0.05 && dejaPaye > 0) return "paye";
-  if (dejaPaye > 0)                  return "reserve";
-  return "attente";
+const getMoyenLabel = (moyen) => PAYMENT_SOURCES.find((p) => p.value === moyen)?.label ?? moyen ?? "Inconnu";
+
+const SELECTION = "*, creneaux_horaires(date, heure_debut)";
+const COLONNES_RECHERCHE = ["contact_last_name", "contact_first_name", "contact_phone", "contact_email", "sacrifice_name", "numero_boucle", "note_interne", "stripe_ref"];
+const COORDONNEES = ["contact_last_name", "contact_first_name", "contact_phone", "contact_email", "sacrifice_name", "note_interne"];
+const LIBELLES_STATUT = Object.fromEntries(STATUT_OPTIONS.map((s) => [s.value, s.label]));
+const COULEURS_EXPORT = { annule: "FFFEE2E2", bouclee: "FFDBEAFE", paye: "FFD1FAE5", reserve: "FFFFEDD5" };
+
+function BoutonTri({ champ, libelle, sortField, sortDir, onTri }) {
+  const actif = sortField === champ;
+  const Fleche = actif && sortDir === "asc" ? FiArrowUp : FiArrowDown;
+  return (
+    <button onClick={() => onTri(champ)} className={`flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold border ${actif ? "bg-teal-600 text-white border-teal-600" : "bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-600 hover:bg-slate-200"}`}>
+      {libelle} <Fleche className={actif ? "" : "opacity-30"} />
+    </button>
+  );
 }
 
-// ─── Calcule les totaux financiers depuis les transactions comptabilité ───────
-function computeFinancesFromHistory(history, montantTotalCents) {
-  let totalEncaisseCents = 0;
-  let totalAnnuleCents   = 0;
-
-  history.forEach(tx => {
-    const montant = Number(tx.montant_cents) || 0;
-    if (tx.type_mouvement === 'encaissement' && montant > 0) {
-      totalEncaisseCents += montant;
-    } else if (tx.type_mouvement === 'annulation' && montant < 0) {
-      totalAnnuleCents += Math.abs(montant);
-    }
-  });
-
-  const netEncaisseCents = totalEncaisseCents - totalAnnuleCents;
-  const prixVenteCents   = Number(montantTotalCents) || 0;
-  const resteAPayer      = Math.max(0, prixVenteCents - netEncaisseCents);
-
-  return {
-    totalEncaisseCents,
-    totalAnnuleCents,
-    netEncaisseCents,
-    prixVenteCents,
-    resteAPayerCents: resteAPayer,
-    totalEncaisse: totalEncaisseCents / 100,
-    totalAnnule:   totalAnnuleCents / 100,
-    netEncaisse:   netEncaisseCents / 100,
-    prixVente:     prixVenteCents / 100,
-    resteAPayer:   resteAPayer / 100,
-    estSolde:      resteAPayer <= 5,
-  };
-}
-
-export default function Tableau({ changeTab, userRole }) {
+export default function Tableau({ changeTab, userRole, cible }) {
   const { showNotification } = useNotification();
+  const estAdmin = userRole === "admin_global" || userRole === "admin_site";
   const [commandes, setCommandes]           = useState([]);
+  const [total, setTotal]                   = useState(0);
+  const [compteurs, setCompteurs]           = useState({ statuts: {}, categories: {} });
   const [joursConfig, setJoursConfig]       = useState([]);
   const [creneauxConfig, setCreneauxConfig] = useState([]);
+  const [tarifs, setTarifs]                 = useState([]);
   const [loading, setLoading]               = useState(true);
 
-  // ── Filtres existants ──────────────────────────────────────────────────────
+  // ── Filtres, tous appliqués par la base ──────────────────────────────────
   const [searchTerm, setSearchTerm]           = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filterDate, setFilterDate]           = useState("");
   const [filterCreneauId, setFilterCreneauId] = useState("");
   const [filterStatut, setFilterStatut]       = useState("");
-
-  // ── Filtres source de paiement + catégorie + tri ─────────────────────────
   const [filterSource, setFilterSource]       = useState("");
   const [filterCategorie, setFilterCategorie] = useState("");
   const [sortField, setSortField]             = useState("ticket_num");
   const [sortDir, setSortDir]                 = useState("desc");
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false);
+  const [limit, setLimit] = useState(50);
+  const hasMore = total > commandes.length;
 
-  // ── Comptabilité pour le filtre source ───────────────────────────────────
-  const [commandePaymentSources, setCommandePaymentSources] = useState({});
-  const [loadingPaymentSources, setLoadingPaymentSources]   = useState(false);
-
-  const [limit, setLimit]     = useState(50);
-  const [hasMore, setHasMore] = useState(true);
-
-  const [selectedOrder, setSelectedOrder]       = useState(null);
-  const [orderHistory, setOrderHistory]         = useState([]);
-  const [computedFinances, setComputedFinances] = useState(null);
-  const [loadingHistory, setLoadingHistory]     = useState(false);
-  const [sendingMail, setSendingMail]           = useState(false);
-  const [isDeleting, setIsDeleting]             = useState(false);
-
-  const [isEditing, setIsEditing]       = useState(false);
-  const [editFormData, setEditFormData] = useState({});
-  const [isSaving, setIsSaving]         = useState(false);
-
-  // ── NOUVEAU : États pour la note interne (édition rapide) ─────────────────
-  const [noteDraft, setNoteDraft]         = useState("");
-  const [editingNote, setEditingNote]     = useState(false);
-  const [savingNote, setSavingNote]       = useState(false);
+  // ── Dossier ouvert ───────────────────────────────────────────────────────
+  const [selectedOrder, setSelectedOrder]   = useState(null);
+  const [orderHistory, setOrderHistory]     = useState([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [sendingMail, setSendingMail]       = useState(false);
+  const [isEditing, setIsEditing]           = useState(false);
+  const [editFormData, setEditFormData]     = useState({});
+  const [isSaving, setIsSaving]             = useState(false);
+  const [noteDraft, setNoteDraft]           = useState("");
+  const [editingNote, setEditingNote]       = useState(false);
+  const [savingNote, setSavingNote]         = useState(false);
+  const [annulation, setAnnulation]         = useState(null); // { motif, stock }
+  const [isDeleting, setIsDeleting]         = useState(false);
+  const [isUnbouclaging, setIsUnbouclaging] = useState(false);
+  const computedFinances = selectedOrder && calculerFinances(orderHistory, selectedOrder.montant_total_cents);
 
   const [showMailModal, setShowMailModal]         = useState(false);
   const [customMailSubject, setCustomMailSubject] = useState("");
   const [customMailBody, setCustomMailBody]       = useState("");
   const [sendingCustomMail, setSendingCustomMail] = useState(false);
+  const [showSmsModal, setShowSmsModal]           = useState(false);
+  const [customSmsBody, setCustomSmsBody]         = useState("");
+  const [sendingCustomSms, setSendingCustomSms]   = useState(false);
 
-  const [showSmsModal, setShowSmsModal]         = useState(false);
-  const [customSmsBody, setCustomSmsBody]       = useState("");
-  const [sendingCustomSms, setSendingCustomSms] = useState(false);
-
-  // ── Switch de place ────────────────────────────────────────────────────────
+  // ── Changement de place ──────────────────────────────────────────────────
   const [switchMode, setSwitchMode]                   = useState(false);
-  const [switchStep, setSwitchStep]                   = useState(0); // 0=sélection source 1=info source 2=saisie dest 3=confirmation
+  const [switchStep, setSwitchStep]                   = useState(0); // 0=choix du ticket 1=vérification 2=destination 3=confirmation
   const [switchSource, setSwitchSource]               = useState(null);
   const [switchSourceHistory, setSwitchSourceHistory] = useState([]);
   const [switchDestNum, setSwitchDestNum]             = useState("");
   const [switchDest, setSwitchDest]                   = useState(null);
   const [switchLoading, setSwitchLoading]             = useState(false);
 
-  // ── Config ─────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    async function loadConfig() {
-      const { data: jours } = await supabase.from("jours_fete").select("*");
-      setJoursConfig(jours || []);
-      const { data: cren } = await supabase.from("creneaux_horaires").select("*").order("date").order("heure_debut");
-      setCreneauxConfig(cren || []);
-    }
-    loadConfig();
-  }, []);
-
-  // ── Ouverture directe depuis le guichet ───────────────────────────────────
-  useEffect(() => {
-    const targetId = sessionStorage.getItem('tableau_open_id');
-    if (!targetId) return;
-    sessionStorage.removeItem('tableau_open_id');
-    supabase
-      .from('commandes')
-      .select('*, creneaux_horaires(date, heure_debut)')
-      .eq('id', targetId)
-      .single()
-      .then(({ data }) => { if (data) handleRowClick(data); });
-  }, []);
-
-  // ── Ouverture depuis le chat (clic sur #numéro) ───────────────────────────
-  useEffect(() => {
-    const ticketNum = sessionStorage.getItem('tableau_search_ticket');
-    if (!ticketNum) return;
-    sessionStorage.removeItem('tableau_search_ticket');
-    supabase
-      .from('commandes')
-      .select('*, creneaux_horaires(date, heure_debut)')
-      .eq('ticket_num', parseInt(ticketNum))
-      .maybeSingle()
-      .then(({ data }) => {
-        if (data) {
-          handleRowClick(data);
-        } else {
-          setSearchTerm(ticketNum);
-        }
-      });
-  }, []);
-
-  // ── Debounce ───────────────────────────────────────────────────────────────
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedSearch(searchTerm.trim());
-    }, 400);
-    return () => clearTimeout(handler);
-  }, [searchTerm]);
-
-  // ── Fetch sources de paiement depuis comptabilite ─────────────────────────
-  useEffect(() => {
-    fetchPaymentSources();
-  }, []);
-
-  async function fetchPaymentSources() {
-    setLoadingPaymentSources(true);
+  /** Lance une action, affiche l'erreur expliquée par le serveur, et indique si elle a réussi. */
+  const agir = async (action, setEnCours) => {
+    setEnCours?.(true);
     try {
-      let allTx = [];
-      let from = 0, more = true;
-      while (more) {
-        const { data, error } = await supabase
-          .from('comptabilite')
-          .select('commande_id, moyen_paiement')
-          .eq('type_mouvement', 'encaissement')
-          .gt('montant_cents', 0)
-          .range(from, from + 999);
-        if (error) throw error;
-        if (data && data.length > 0) { allTx.push(...data); from += 1000; }
-        else more = false;
-      }
-
-      const map = {};
-      allTx.forEach(tx => {
-        if (!tx.commande_id) return;
-        if (!map[tx.commande_id]) map[tx.commande_id] = new Set();
-        map[tx.commande_id].add(tx.moyen_paiement);
-      });
-      const result = {};
-      Object.keys(map).forEach(k => { result[k] = Array.from(map[k]); });
-      setCommandePaymentSources(result);
-    } catch (err) {
-      console.error("Erreur chargement sources paiement", err);
+      await action();
+      return true;
+    } catch (erreur) {
+      showNotification(erreur.message, "error");
+      return false;
     } finally {
-      setLoadingPaymentSources(false);
+      setEnCours?.(false);
     }
-  }
-
-  // ── Fetch principal ────────────────────────────────────────────────────────
-  useEffect(() => {
-    fetchData();
-    const sub = supabase.channel('table_realtime')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'commandes' }, () => fetchData())
-      .subscribe();
-    return () => { supabase.removeChannel(sub); };
-  }, [limit, debouncedSearch, filterDate, filterCreneauId, sortField, sortDir]);
-
-  useEffect(() => {
-    if (filterSource && Object.keys(commandePaymentSources).length === 0) {
-      fetchPaymentSources();
-    }
-  }, [filterSource]);
-
-  async function fetchData() {
-    setLoading(true);
-    try {
-      let query = supabase
-        .from("commandes")
-        .select(`*, creneaux_horaires ( date, heure_debut )`, { count: 'exact' })
-        .not("contact_last_name", "is", null)
-        .neq("contact_last_name", "")
-        .neq("statut", "disponible")
-        .neq("statut", "brouillon");
-        // SUPPRIMÉ : .neq("statut", "en_attente") pour afficher les résas guichet sans encaissement
-
-      if (filterCreneauId) {
-        query = query.eq('creneau_id', filterCreneauId);
-      } else if (filterDate && creneauxConfig.length > 0) {
-        const ids = creneauxConfig.filter(c => c.date === filterDate).map(c => c.id);
-        query = ids.length > 0
-          ? query.in('creneau_id', ids)
-          : query.eq('creneau_id', '00000000-0000-0000-0000-000000000000');
-      }
-
-      if (debouncedSearch) {
-        const isNumeric   = /^\d+$/.test(debouncedSearch);
-        const isTicketNum = isNumeric && debouncedSearch.length < 8;
-        query = isTicketNum
-          ? query.or(`contact_phone.ilike.%${debouncedSearch}%,contact_last_name.ilike.%${debouncedSearch}%,contact_first_name.ilike.%${debouncedSearch}%,contact_email.ilike.%${debouncedSearch}%,numero_boucle.ilike.%${debouncedSearch}%,stripe_ref.ilike.%${debouncedSearch}%,note_interne.ilike.%${debouncedSearch}%,ticket_num.eq.${debouncedSearch}`)
-          : query.or(`contact_phone.ilike.%${debouncedSearch}%,contact_last_name.ilike.%${debouncedSearch}%,contact_first_name.ilike.%${debouncedSearch}%,contact_email.ilike.%${debouncedSearch}%,numero_boucle.ilike.%${debouncedSearch}%,stripe_ref.ilike.%${debouncedSearch}%,note_interne.ilike.%${debouncedSearch}%`);
-      }
-
-      // Appliquer le tri UNE seule fois avant la boucle (order() mute l'objet et s'accumule si rappelé)
-      const sortedQuery = query.order(sortField, { ascending: sortDir === 'asc' });
-
-      if (limit >= 9999) {
-        // Pagination complète — bypass la limite serveur PostgREST
-        let allRows = [];
-        let page = 0, more = true;
-        while (more) {
-          const { data: batch, error: e } = await sortedQuery.range(page * 1000, page * 1000 + 999);
-          if (e) throw e;
-          if (batch && batch.length > 0) { allRows.push(...batch); page++; }
-          else more = false;
-        }
-        setCommandes(allRows);
-        setHasMore(false);
-      } else {
-        const { data, error, count } = await sortedQuery.limit(limit);
-        if (error) throw error;
-        setCommandes(data || []);
-        setHasMore(count > (data || []).length);
-      }
-    } catch (err) {
-      console.error(err);
-      showNotification("Erreur de chargement du registre", "error");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  // ── Switch de place ────────────────────────────────────────────────────────
-  const handleStartSwitch = () => {
-    setSwitchMode(true);
-    setSwitchStep(0);
-    setSwitchSource(null);
-    setSwitchDest(null);
-    setSwitchDestNum("");
-    setSwitchSourceHistory([]);
-    setSelectedOrder(null);
   };
 
+  useEffect(() => {
+    Promise.all([
+      exiger(supabase.from("jours_fete").select("*").order("numero")),
+      exiger(supabase.from("creneaux_horaires").select("*").order("date").order("heure_debut")),
+      exiger(supabase.from("tarifs").select("*").order("categorie")),
+    ]).then(([jours, creneaux, listeTarifs]) => {
+      setJoursConfig(jours);
+      setCreneauxConfig(creneaux);
+      setTarifs(listeTarifs);
+    }).catch(() => showNotification("Les créneaux n'ont pas pu être chargés.", "error"));
+  }, [showNotification]);
+
+  useEffect(() => {
+    const attente = setTimeout(() => {
+      setDebouncedSearch(searchTerm.trim());
+    }, 400);
+    return () => clearTimeout(attente);
+  }, [searchTerm]);
+
+  // ── Requête du registre ──────────────────────────────────────────────────
+  const requeteRegistre = useCallback((colonnes, options, sauf) => {
+    let requete = supabase.from("commandes").select(colonnes, options).not("statut", "in", "(disponible,brouillon)");
+    if (filterCreneauId) requete = requete.eq("creneau_id", filterCreneauId);
+    else if (filterDate) requete = requete.in("creneau_id", creneauxConfig.filter((c) => c.date === filterDate).map((c) => c.id));
+    if (debouncedSearch) {
+      const numero = /^#?(\d{1,6})$/.exec(debouncedSearch)?.[1];
+      requete = requete.or(`${filtreRecherche(debouncedSearch, COLONNES_RECHERCHE)}${numero ? `,ticket_num.eq.${numero}` : ""}`);
+    }
+    if (filterSource) requete = requete.contains("sources_paiement", [filterSource]);
+    if (filterStatut && sauf !== "statut") requete = requete.in("statut", STATUTS_BASE[filterStatut]);
+    if (filterCategorie && sauf !== "categorie") requete = requete.eq("categorie", filterCategorie);
+    return requete;
+  }, [creneauxConfig, debouncedSearch, filterCategorie, filterCreneauId, filterDate, filterSource, filterStatut]);
+
+  const requeteTriee = useCallback(
+    () => requeteRegistre(SELECTION).order(sortField, { ascending: sortDir === "asc" }).order("id"),
+    [requeteRegistre, sortField, sortDir],
+  );
+
+  // Une réponse en retard ne doit pas remplacer celle d'une recherche plus récente
+  const demande = useRef(0);
+  const fetchData = useCallback(async () => {
+    const numero = ++demande.current;
+    setLoading(true);
+    const compter = async (requete) => {
+      const { count, error } = await requete;
+      if (error) throw error;
+      return count;
+    };
+    const tete = { count: "exact", head: true };
+    const statuts = Object.keys(STATUTS_BASE);
+    try {
+      const [lignes, nombre, parStatut, parCategorie] = await Promise.all([
+        toutCharger(requeteTriee, limit),
+        compter(requeteRegistre("id", tete)),
+        Promise.all(statuts.map((s) => compter(requeteRegistre("id", tete, "statut").in("statut", STATUTS_BASE[s])))),
+        Promise.all(tarifs.map((t) => compter(requeteRegistre("id", tete, "categorie").eq("categorie", t.categorie)))),
+      ]);
+      if (numero !== demande.current) return;
+      setCommandes(lignes);
+      setTotal(nombre);
+      setCompteurs({
+        statuts: Object.fromEntries(statuts.map((s, i) => [s, parStatut[i]])),
+        categories: Object.fromEntries(tarifs.map((t, i) => [t.categorie, parCategorie[i]])),
+      });
+    } catch {
+      if (numero === demande.current) showNotification("Le registre n'a pas pu être chargé.", "error");
+    } finally {
+      if (numero === demande.current) setLoading(false);
+    }
+  }, [limit, requeteRegistre, requeteTriee, showNotification, tarifs]);
+
+  const recharger = useRef(fetchData);
+  useEffect(() => {
+    recharger.current = fetchData;
+    fetchData();
+  }, [fetchData]);
+
+  useEffect(() => {
+    let attente;
+    // Plusieurs changements rapprochés ne déclenchent qu'un seul rechargement
+    const canal = supabase.channel("registre")
+      .on("postgres_changes", { event: "*", schema: "public", table: "commandes" }, () => {
+        clearTimeout(attente);
+        attente = setTimeout(() => recharger.current(), 1500);
+      })
+      .subscribe();
+    return () => {
+      clearTimeout(attente);
+      supabase.removeChannel(canal);
+    };
+  }, []);
+
+  // ── Dossier ──────────────────────────────────────────────────────────────
+  const ouvrirDossier = useCallback(async (id) => {
+    setLoadingHistory(true);
+    setIsEditing(false);
+    setEditingNote(false);
+    setAnnulation(null);
+    try {
+      const [cmd, historique] = await Promise.all([
+        exiger(supabase.from("commandes").select(SELECTION).eq("id", id).maybeSingle()),
+        exiger(supabase.from("comptabilite").select("*").eq("commande_id", id).order("created_at", { ascending: false })),
+      ]);
+      if (!cmd) return showNotification("Dossier introuvable.", "error");
+      setSelectedOrder(cmd);
+      setOrderHistory(historique);
+      setNoteDraft(cmd.note_interne || "");
+    } catch {
+      showNotification("Le dossier n'a pas pu être chargé.", "error");
+    } finally {
+      setLoadingHistory(false);
+    }
+  }, [showNotification]);
+
+  useEffect(() => {
+    if (!cible) return;
+    async function ouvrirCible() {
+      if (cible.id) return ouvrirDossier(cible.id);
+      try {
+        const trouves = await exiger(supabase.from("commandes").select("id, statut").eq("ticket_num", cible.ticket).not("statut", "in", "(disponible,brouillon)"));
+        const actif = trouves.find((c) => statutMetier(c) !== "annule") ?? trouves[0];
+        if (actif) ouvrirDossier(actif.id);
+        else showNotification(`Le ticket #${cible.ticket} n'a pas de réservation.`, "info");
+      } catch {
+        showNotification("Le dossier n'a pas pu être ouvert.", "error");
+      }
+    }
+    ouvrirCible();
+  }, [cible, ouvrirDossier, showNotification]);
+
+  const handleCloseModal = () => {
+    setSelectedOrder(null);
+    setIsEditing(false);
+    setEditingNote(false);
+    setAnnulation(null);
+  };
+
+  const startEditing = () => {
+    setEditFormData({ ...selectedOrder, montant_total_euros: montant(selectedOrder.montant_total_cents) });
+    setIsEditing(true);
+  };
+  const cancelEditing = () => setIsEditing(false);
+
+  const handleSaveEdit = async () => {
+    const f = editFormData;
+    const prix = enCentimes(f.montant_total_euros);
+    if (prix === null) return showNotification("Le prix de vente est invalide.", "error");
+    let id = selectedOrder.id;
+    await agir(async () => {
+      const modifications = Object.fromEntries(COORDONNEES
+        .map((champ) => [champ, f[champ]?.trim() || null])
+        .filter(([champ, valeur]) => valeur !== (selectedOrder[champ] || null)));
+      if (Object.keys(modifications).length) {
+        await exiger(supabase.from("commandes").update(modifications).eq("id", id).select("id").single());
+        logAction("MODIFICATION", "COMMANDE", { action: "Modification du dossier", ticket: selectedOrder.ticket_num, champs: Object.keys(modifications) });
+      }
+      if (prix !== selectedOrder.montant_total_cents || f.categorie !== selectedOrder.categorie) {
+        await rpc("changer_tarif", { p_commande_id: id, p_categorie: f.categorie, p_prix_cents: estAdmin ? prix : null });
+      }
+      if (f.creneau_id && f.creneau_id !== selectedOrder.creneau_id) {
+        const place = await rpc("changer_place", { p_source_id: id, p_dest_creneau: f.creneau_id });
+        id = place.id;
+        showNotification(`Créneau changé. Le nouveau numéro de ticket est ${place.ticket_num} : renvoyez le billet au client.`, "success");
+      } else {
+        showNotification("Modifications enregistrées.", "success");
+      }
+    }, setIsSaving);
+    // Même après une erreur, on affiche ce qui est réellement enregistré
+    await Promise.all([ouvrirDossier(id), fetchData()]);
+  };
+
+  const handleSaveNote = () => agir(async () => {
+    const note = noteDraft.trim() || null;
+    await exiger(supabase.from("commandes").update({ note_interne: note }).eq("id", selectedOrder.id).select("id").single());
+    logAction("MODIFICATION", "COMMANDE", { action: note ? "Note interne modifiée" : "Note interne supprimée", ticket: selectedOrder.ticket_num });
+    showNotification(note ? "Note enregistrée." : "Note supprimée.", "success");
+    await ouvrirDossier(selectedOrder.id);
+  }, setSavingNote);
+
+  const handleCancelNote = () => {
+    setNoteDraft(selectedOrder?.note_interne || "");
+    setEditingNote(false);
+  };
+
+  const handlePrendreEnCharge = () => changeTab("prise_en_charge", { id: selectedOrder.id });
+
+  // ── Messages au client ───────────────────────────────────────────────────
+  const renvoyerBillet = (cmd) => agir(async () => {
+    await appelerApi("send-ticket-email", { commandeId: cmd.id });
+    showNotification("Billet envoyé par email.", "success");
+  }, setSendingMail);
+
+  const envoyerConfirmationSms = (cmd) => agir(async () => {
+    await appelerApi("send-sms", { commandeId: cmd.id, type: "confirmation" });
+    showNotification("SMS de confirmation envoyé.", "success");
+  }, setSendingCustomSms);
+
+  const handleSendCustomMail = (e) => {
+    e.preventDefault();
+    return agir(async () => {
+      await appelerApi("send-custom-email", { commandeId: selectedOrder.id, subject: customMailSubject, message: customMailBody, type: "libre" });
+      showNotification("Email envoyé.", "success");
+      setShowMailModal(false); setCustomMailSubject(""); setCustomMailBody("");
+    }, setSendingCustomMail);
+  };
+
+  const handleSendCustomSms = (e) => {
+    e.preventDefault();
+    return agir(async () => {
+      await appelerApi("send-sms", { commandeId: selectedOrder.id, message: customSmsBody, type: "libre" });
+      showNotification("SMS envoyé.", "success");
+      setShowSmsModal(false); setCustomSmsBody("");
+    }, setSendingCustomSms);
+  };
+
+  // ── Annulations (administrateurs) ────────────────────────────────────────
+  const handleAnnulerDossier = (e) => {
+    e.preventDefault();
+    return agir(async () => {
+      await rpc("annuler_commande", { p_commande_id: selectedOrder.id, p_motif: annulation.motif, p_remettre_en_stock: annulation.stock });
+      showNotification("Réservation annulée.", "success");
+      await Promise.all([ouvrirDossier(selectedOrder.id), fetchData()]);
+    }, setIsDeleting);
+  };
+
+  const handleAnnulerBouclage = async () => {
+    if (!window.confirm(`Annuler le bouclage du ticket #${selectedOrder.ticket_num} ?`)) return;
+    await agir(async () => {
+      await rpc("annuler_bouclage", { p_commande_id: selectedOrder.id });
+      showNotification("Bouclage annulé.", "success");
+      await Promise.all([ouvrirDossier(selectedOrder.id), fetchData()]);
+    }, setIsUnbouclaging);
+  };
+
+  // ── Changement de place ──────────────────────────────────────────────────
   const handleCancelSwitch = () => {
     setSwitchMode(false);
     setSwitchStep(0);
@@ -325,547 +372,109 @@ export default function Tableau({ changeTab, userRole }) {
     setSwitchSourceHistory([]);
   };
 
-  const handleSelectSwitchSource = async (cmd) => {
-    if (cmd.statut === 'bouclee') {
-      showNotification("Impossible de switcher un ticket bouclé.", "error");
-      return;
-    }
-    setSwitchLoading(true);
-    try {
-      const { data } = await supabase.from('comptabilite').select('*').eq('commande_id', cmd.id).order('created_at', { ascending: true });
+  const handleStartSwitch = () => {
+    handleCancelSwitch();
+    setSelectedOrder(null);
+    setSwitchMode(true);
+  };
+
+  const handleSelectSwitchSource = (cmd) => {
+    if (["bouclee", "annule"].includes(statutMetier(cmd))) return showNotification("Ce ticket ne peut pas être déplacé.", "error");
+    return agir(async () => {
+      setSwitchSourceHistory(await exiger(supabase.from("comptabilite").select("*").eq("commande_id", cmd.id).order("created_at")));
       setSwitchSource(cmd);
-      setSwitchSourceHistory(data || []);
       setSwitchStep(1);
-    } catch {
-      showNotification("Erreur chargement source.", "error");
-    } finally {
-      setSwitchLoading(false);
-    }
+    }, setSwitchLoading);
   };
 
-  const handleLookupSwitchDest = async () => {
-    const num = parseInt(switchDestNum);
-    if (!num || isNaN(num)) return showNotification("Entrez un numéro de ticket valide.", "error");
-    if (num === switchSource?.ticket_num) return showNotification("C'est le même ticket que la source !", "error");
-    setSwitchLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from('commandes')
-        .select('*, creneaux_horaires(date, heure_debut)')
-        .eq('ticket_num', num)
-        .maybeSingle();
-      if (error || !data) { showNotification(`Ticket #${num} introuvable.`, "error"); return; }
-      if (data.statut !== 'disponible') {
-        showNotification(`Ticket #${num} n'est pas libre — statut : ${data.statut}.`, "error");
-        return;
-      }
-      setSwitchDest(data);
+  const handleLookupSwitchDest = () => {
+    const numero = Number(switchDestNum);
+    if (!Number.isInteger(numero) || numero <= 0) return showNotification("Entrez un numéro de ticket valide.", "error");
+    return agir(async () => {
+      const [libre] = await exiger(supabase.from("commandes").select(SELECTION).eq("ticket_num", numero).eq("statut", "disponible").limit(1));
+      if (!libre) throw new Error(`Le ticket #${numero} n'est pas libre.`);
+      setSwitchDest(libre);
       setSwitchStep(3);
-    } catch {
-      showNotification("Erreur lors de la recherche.", "error");
-    } finally {
-      setSwitchLoading(false);
-    }
+    }, setSwitchLoading);
   };
 
-  const handleConfirmSwitch = async () => {
-    if (!switchSource || !switchDest) return;
-    setSwitchLoading(true);
-    try {
-      const noteTransfert = `[Transféré du ticket #${switchSource.ticket_num}]${switchSource.note_interne ? ' ' + switchSource.note_interne : ''}`;
+  const handleConfirmSwitch = () => agir(async () => {
+    await rpc("changer_place", { p_source_id: switchSource.id, p_dest_ticket: switchDest.ticket_num });
+    showNotification(`Place changée : ticket #${switchSource.ticket_num} vers #${switchDest.ticket_num}. Renvoyez le billet au client.`, "success");
+    handleCancelSwitch();
+    await fetchData();
+  }, setSwitchLoading);
 
-      // 1. Copier toutes les infos client vers le ticket destination
-      //    Le creneau_id N'est PAS transféré : le ticket destination garde son propre créneau
-      const { error: e1 } = await supabase.from('commandes').update({
-        contact_first_name:  switchSource.contact_first_name,
-        contact_last_name:   switchSource.contact_last_name,
-        contact_phone:       switchSource.contact_phone,
-        contact_email:       switchSource.contact_email,
-        categorie:           switchSource.categorie,
-        montant_total_cents: switchSource.montant_total_cents,
-        montant_paye_cents:  switchSource.montant_paye_cents,
-        acompte_cents:       switchSource.acompte_cents,
-        statut:              switchSource.statut,
-        sacrifice_name:      switchSource.sacrifice_name,
-        numero_boucle:       switchSource.numero_boucle,
-        note_interne:        noteTransfert,
-        stripe_ref:          switchSource.stripe_ref,
-      }).eq('id', switchDest.id);
-      if (e1) throw e1;
+  // ── Affichage ────────────────────────────────────────────────────────────
+  const getJourLabel = (date) => nomDuJour(joursConfig, date);
+  const uniqueDates = [...new Set(creneauxConfig.map((c) => c.date))];
 
-      // 2. Transférer les enregistrements comptabilité via RPC (contourne le RLS insert-only)
-      if (switchSourceHistory.length > 0) {
-        const { error: e2 } = await supabase.rpc('transferer_historique_comptabilite', {
-          p_source_commande_id: switchSource.id,
-          p_dest_commande_id:   switchDest.id,
-          p_dest_ticket_num:    switchDest.ticket_num,
-        });
-        if (e2) throw e2;
-      }
-
-      // 3. Remettre le ticket source en stock (disponible)
-      const { error: e3 } = await supabase.from('commandes').update({
-        contact_first_name:  null,
-        contact_last_name:   null,
-        contact_phone:       null,
-        contact_email:       null,
-        categorie:           null,
-        montant_total_cents: 0,
-        montant_paye_cents:  0,
-        acompte_cents:       null,
-        statut:              'disponible',
-        sacrifice_name:      null,
-        numero_boucle:       null,
-        note_interne:        null,
-        stripe_ref:          null,
-      }).eq('id', switchSource.id);
-      if (e3) throw e3;
-
-      logAction('MODIFICATION', 'SWITCH_TICKET', {
-        ticket_source:               switchSource.ticket_num,
-        ticket_dest:                 switchDest.ticket_num,
-        client:                      `${switchSource.contact_first_name} ${switchSource.contact_last_name}`,
-        nb_transactions_transferees: switchSourceHistory.length,
-      });
-
-      showNotification(`Switch effectué : ticket #${switchSource.ticket_num} → #${switchDest.ticket_num}`, "success");
-      handleCancelSwitch();
-      fetchData();
-    } catch (err) {
-      showNotification("Erreur lors du switch : " + err.message, "error");
-    } finally {
-      setSwitchLoading(false);
-    }
-  };
-
-  // ── Filtre statut + source + catégorie côté client ────────────────────────
-  const filteredCommandes = useMemo(() => {
-    let result = commandes;
-    if (filterStatut) {
-      result = result.filter(cmd => getStatutMetier(cmd) === filterStatut);
-    }
-    if (filterSource) {
-      result = result.filter(cmd => {
-        const sources = commandePaymentSources[cmd.id] || [];
-        return sources.includes(filterSource);
-      });
-    }
-    if (filterCategorie) {
-      result = result.filter(cmd => cmd.categorie === filterCategorie);
-    }
-    return result;
-  }, [commandes, filterStatut, filterSource, filterCategorie, commandePaymentSources]);
-
-  const countsByStatut = useMemo(() => {
-    const counts = { attente: 0, reserve: 0, paye: 0, bouclee: 0, annule: 0 };
-    commandes.forEach(cmd => {
-      const s = getStatutMetier(cmd);
-      if (s in counts) counts[s]++;
-    });
-    return counts;
-  }, [commandes]);
-
-  const countsBySource = useMemo(() => {
-    const counts = { stripe_web: 0, stripe_guichet: 0, cb: 0, especes: 0 };
-    commandes.forEach(cmd => {
-      const sources = commandePaymentSources[cmd.id] || [];
-      sources.forEach(s => {
-        if (s in counts) counts[s]++;
-      });
-    });
-    return counts;
-  }, [commandes, commandePaymentSources]);
-
-  const countsByCategorie = useMemo(() => {
-    const counts = { A: 0, B: 0, C: 0 };
-    commandes.forEach(cmd => {
-      if (cmd.statut !== 'annule' && cmd.categorie in counts) counts[cmd.categorie]++;
-    });
-    return counts;
-  }, [commandes]);
-
-  // ── Helpers ────────────────────────────────────────────────────────────────
-  const getJourLabel = (dateStr) => {
-    if (!dateStr) return "-";
-    const j = joursConfig.find(jd => jd.date_fete === dateStr);
-    return j ? `Jour ${j.numero}` : "Jour Inconnu";
-  };
-
-  const uniqueDates = [...new Set(creneauxConfig.map(c => c.date))];
-
-  const handleSortToggle = (field) => {
-    if (sortField === field) {
-      setSortDir(prev => prev === 'asc' ? 'desc' : 'asc');
-    } else {
-      setSortField(field);
-      setSortDir('desc');
+  const handleSortToggle = (champ) => {
+    if (sortField === champ) setSortDir((sens) => (sens === "asc" ? "desc" : "asc"));
+    else {
+      setSortField(champ);
+      setSortDir("desc");
     }
     setLimit(50);
   };
 
-  // ── Chargement historique ─────────────────────────────────────────────────
-  const handleRowClick = async (cmd) => {
-    setSelectedOrder(cmd);
-    setLoadingHistory(true);
-    setComputedFinances(null);
-    setIsEditing(false);
-    // ── NOUVEAU : initialiser le brouillon de note ───────────────────────────
-    setNoteDraft(cmd.note_interne || "");
-    setEditingNote(false);
-    try {
-      const { data, error } = await supabase
-        .from('comptabilite')
-        .select('*')
-        .eq('commande_id', cmd.id)
-        .order('created_at', { ascending: false });
-      if (error) throw error;
-
-      const history = data || [];
-      setOrderHistory(history);
-      const finances = computeFinancesFromHistory(history, cmd.montant_total_cents);
-      setComputedFinances(finances);
-    } catch (err) {
-      console.error(err);
-      showNotification("Erreur chargement historique", "error");
-    } finally {
-      setLoadingHistory(false);
-    }
-  };
-
-  const handleCloseModal  = () => { 
-    setSelectedOrder(null); 
-    setIsEditing(false); 
-    setComputedFinances(null);
-    setEditingNote(false);
-    setNoteDraft("");
-  };
-
-  const startEditing = () => {
-    setEditFormData({ 
-      ...selectedOrder, 
-      montant_total_euros: (selectedOrder.montant_total_cents / 100).toFixed(2),
-      note_interne: selectedOrder.note_interne || ""
-    });
-    setIsEditing(true);
-  };
-  const cancelEditing = () => { setIsEditing(false); setEditFormData({}); };
-
-  const handleSaveEdit = async () => {
-    setIsSaving(true);
-    try {
-      const updatedData = {
-        contact_last_name:   editFormData.contact_last_name,
-        contact_first_name:  editFormData.contact_first_name,
-        contact_phone:       editFormData.contact_phone,
-        contact_email:       editFormData.contact_email,
-        sacrifice_name:      editFormData.sacrifice_name,
-        creneau_id:          editFormData.creneau_id || null,
-        montant_total_cents: Math.round(parseFloat(editFormData.montant_total_euros || 0) * 100),
-        note_interne:        editFormData.note_interne || null,
-      };
-      const { data, error } = await supabase
-        .from('commandes').update(updatedData).eq('id', selectedOrder.id)
-        .select('*, creneaux_horaires(date, heure_debut)').single();
-      if (error) throw error;
-      showNotification("Modifications enregistrées avec succès", "success");
-      logAction('MODIFICATION', 'COMMANDE', { action: 'Modification manuelle du dossier', ticket: selectedOrder.ticket_num });
-      const finances = computeFinancesFromHistory(orderHistory, data.montant_total_cents);
-      setComputedFinances(finances);
-      setSelectedOrder(data);
-      setNoteDraft(data.note_interne || "");
-      setIsEditing(false);
-    } catch (err) {
-      console.error(err);
-      showNotification("Erreur lors de la sauvegarde", "error");
-    } finally {
-      setIsSaving(false);
-    }
-  };
-
-  // ── NOUVEAU : Sauvegarde rapide de la note (indépendante du mode édition) ─
-  const handleSaveNote = async () => {
-    if (!selectedOrder) return;
-    setSavingNote(true);
-    try {
-      const cleanNote = noteDraft.trim() || null;
-      const { data, error } = await supabase
-        .from('commandes')
-        .update({ note_interne: cleanNote })
-        .eq('id', selectedOrder.id)
-        .select('*, creneaux_horaires(date, heure_debut)')
-        .single();
-      if (error) throw error;
-
-      setSelectedOrder(data);
-      setNoteDraft(data.note_interne || "");
-      setEditingNote(false);
-      showNotification(
-        cleanNote ? "Note enregistrée ✓" : "Note supprimée",
-        "success"
-      );
-      logAction('MODIFICATION', 'COMMANDE', { 
-        action: cleanNote ? 'Ajout/modification note interne' : 'Suppression note interne', 
-        ticket: selectedOrder.ticket_num 
-      });
-
-      // Met à jour la liste locale pour refléter le changement sans recharger
-      setCommandes(prev => prev.map(c => 
-        c.id === selectedOrder.id ? { ...c, note_interne: cleanNote } : c
-      ));
-    } catch (err) {
-      console.error(err);
-      showNotification("Erreur lors de la sauvegarde de la note", "error");
-    } finally {
-      setSavingNote(false);
-    }
-  };
-
-  const handleCancelNote = () => {
-    setNoteDraft(selectedOrder?.note_interne || "");
-    setEditingNote(false);
-  };
-
-  const handlePrendreEnCharge = () => {
-    sessionStorage.setItem('pending_commande_id', selectedOrder.id);
-    if (changeTab) changeTab('prise_en_charge');
-  };
-
-  const renvoyerBillet = async (cmd) => {
-    setSendingMail(true);
-    try {
-      const dateFormatee  = cmd.creneaux_horaires?.date
-        ? new Date(cmd.creneaux_horaires.date).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' })
-        : "Date inconnue";
-      const heureFormatee = cmd.creneaux_horaires?.heure_debut ? cmd.creneaux_horaires.heure_debut.slice(0, 5) : "";
-      const qrData        = JSON.stringify({ id: cmd.id, ticket: cmd.ticket_num, nom: cmd.contact_last_name });
-      const response      = await fetch("/api/send-ticket-email", {
-        method:  "POST",
-        headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify({
-          email: cmd.contact_email, firstName: cmd.contact_first_name, lastName: cmd.contact_last_name,
-          phone: cmd.contact_phone, ticketNum: cmd.ticket_num, sacrificeName: cmd.sacrifice_name,
-          dateCreneau: dateFormatee, heureCreneau: heureFormatee, qrData
-        }),
-      });
-      if (response.ok) {
-        showNotification("Billet renvoyé avec succès !", "success");
-        logAction('MODIFICATION', 'COMMANDE', { action: 'Renvoi du billet', ticket: cmd.ticket_num });
-      } else throw new Error("Erreur serveur lors de l'envoi");
-    } catch (err) { console.error(err); showNotification("Impossible d'envoyer l'email.", "error"); }
-    finally { setSendingMail(false); }
-  };
-
-  const envoyerConfirmationSms = async (cmd) => {
-    setSendingCustomSms(true);
-    try {
-      const jourStr  = cmd.creneaux_horaires ? getJourLabel(cmd.creneaux_horaires.date) : "Date inconnue";
-      const heureStr = cmd.creneaux_horaires ? cmd.creneaux_horaires.heure_debut.slice(0, 5) : "";
-      const messageSms = `Confirmation reservation\n${cmd.sacrifice_name}\nN : ${cmd.ticket_num}\n${jourStr} a ${heureStr}\nRDV a partir du 15/05 pour choisir l'agneau`;
-      const response = await fetch("/api/send-sms", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: cmd.contact_phone, message: messageSms }),
-      });
-      if (response.ok) {
-        showNotification("SMS de confirmation envoyé !", "success");
-        logAction('CONTACT', 'COMMANDE', { action: 'SMS Confirmation Client', ticket: cmd.ticket_num });
-      } else throw new Error("Erreur serveur");
-    } catch (err) { console.error(err); showNotification("Erreur d'envoi SMS de confirmation.", "error"); }
-    finally { setSendingCustomSms(false); }
-  };
-
-  const handleSendCustomMail = async (e) => {
-    e.preventDefault();
-    if (!customMailSubject.trim() || !customMailBody.trim()) return showNotification("Veuillez remplir tous les champs.", "error");
-    setSendingCustomMail(true);
-    try {
-      const response = await fetch("/api/send-custom-email", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: selectedOrder.contact_email, subject: customMailSubject,
-          message: customMailBody, firstName: selectedOrder.contact_first_name, lastName: selectedOrder.contact_last_name
-        }),
-      });
-      if (response.ok) {
-        showNotification("Email envoyé !", "success");
-        logAction('CONTACT', 'COMMANDE', { action: 'Email client', ticket: selectedOrder.ticket_num, sujet: customMailSubject });
-        setShowMailModal(false); setCustomMailSubject(""); setCustomMailBody("");
-      } else throw new Error("Erreur");
-    } catch (err) { showNotification("Erreur d'envoi.", "error"); }
-    finally { setSendingCustomMail(false); }
-  };
-
-  const handleSendCustomSms = async (e) => {
-    e.preventDefault();
-    if (!customSmsBody.trim()) return showNotification("Message vide.", "error");
-    setSendingCustomSms(true);
-    try {
-      const response = await fetch("/api/send-sms", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: selectedOrder.contact_phone, message: customSmsBody }),
-      });
-      if (response.ok) {
-        showNotification("SMS envoyé !", "success");
-        logAction('CONTACT', 'COMMANDE', { action: 'SMS client libre', ticket: selectedOrder.ticket_num });
-        setShowSmsModal(false); setCustomSmsBody("");
-      } else throw new Error("Erreur");
-    } catch (err) { showNotification("Erreur d'envoi SMS.", "error"); }
-    finally { setSendingCustomSms(false); }
-  };
-
-  const handleDeleteOrder = async () => {
-    if (!window.confirm(`⚠️ Supprimer DÉFINITIVEMENT le dossier #${selectedOrder.ticket_num} ?`)) return;
-    setIsDeleting(true);
-    try {
-      const { error } = await supabase.from('commandes').delete().eq('id', selectedOrder.id);
-      if (error) throw error;
-      showNotification("Supprimée avec succès", "success");
-      logAction('SUPPRESSION', 'COMMANDE', { action: 'Suppression définitive', ticket: selectedOrder.ticket_num });
-      setSelectedOrder(null);
-      setComputedFinances(null);
-    } catch (err) { showNotification("Erreur suppression", "error"); }
-    finally { setIsDeleting(false); }
-  };
-
-  // ── Annulation du bouclage (admin uniquement) ─────────────────────────────
-  const [isUnbouclaging, setIsUnbouclaging] = useState(false);
-
-  const handleAnnulerBouclage = async () => {
-    if (!window.confirm(`Remettre le ticket #${selectedOrder.ticket_num} en "Payé" (non bouclé) ?`)) return;
-    setIsUnbouclaging(true);
-    try {
-      const { data, error } = await supabase
-        .from('commandes')
-        .update({ statut: 'paye_integralement', numero_boucle: null })
-        .eq('id', selectedOrder.id)
-        .select('*, creneaux_horaires(date, heure_debut)')
-        .single();
-      if (error) throw error;
-      showNotification(`Ticket #${selectedOrder.ticket_num} remis en "Payé" — bouclage annulé.`, "success");
-      logAction('MODIFICATION', 'BOUCLAGE', { action: 'Annulation bouclage admin', ticket: selectedOrder.ticket_num });
-      setSelectedOrder(data);
-      setCommandes(prev => prev.map(c => c.id === data.id ? data : c));
-    } catch (err) {
-      showNotification("Erreur lors de l'annulation du bouclage : " + err.message, "error");
-    } finally {
-      setIsUnbouclaging(false);
-    }
-  };
-
-  // ── Export Excel ───────────────────────────────────────────────────────────
-  const exportToExcel = async () => {
-    showNotification("Préparation de l'export Excel...", "info");
-    let exportQuery = supabase.from("commandes")
-      .select(`*, creneaux_horaires ( date, heure_debut )`)
-      .not("contact_last_name", "is", null)
-      .neq("contact_last_name", "")
-      .neq("statut", "disponible")
-      .neq("statut", "brouillon");
-      // SUPPRIMÉ : .neq("statut", "en_attente") pour s'assurer que l'export contienne aussi les résas guichet
-
-    if (filterCreneauId) {
-      exportQuery = exportQuery.eq('creneau_id', filterCreneauId);
-    } else if (filterDate && creneauxConfig.length > 0) {
-      const ids = creneauxConfig.filter(c => c.date === filterDate).map(c => c.id);
-      if (ids.length > 0) exportQuery = exportQuery.in('creneau_id', ids);
-    }
-    if (debouncedSearch) {
-      const isNumeric   = /^\d+$/.test(debouncedSearch);
-      const isTicketNum = isNumeric && debouncedSearch.length < 8;
-      exportQuery = isTicketNum
-        ? exportQuery.or(`contact_phone.ilike.%${debouncedSearch}%,contact_last_name.ilike.%${debouncedSearch}%,contact_first_name.ilike.%${debouncedSearch}%,contact_email.ilike.%${debouncedSearch}%,numero_boucle.ilike.%${debouncedSearch}%,stripe_ref.ilike.%${debouncedSearch}%,note_interne.ilike.%${debouncedSearch}%,ticket_num.eq.${debouncedSearch}`)
-        : exportQuery.or(`contact_phone.ilike.%${debouncedSearch}%,contact_last_name.ilike.%${debouncedSearch}%,contact_first_name.ilike.%${debouncedSearch}%,contact_email.ilike.%${debouncedSearch}%,numero_boucle.ilike.%${debouncedSearch}%,stripe_ref.ilike.%${debouncedSearch}%,note_interne.ilike.%${debouncedSearch}%`);
-    }
-
-    // Pagination pour bypasser la limite serveur PostgREST (max ~1000 sans range)
-    const sortedExportQuery = exportQuery.order(sortField, { ascending: sortDir === 'asc' });
-    let allData = [];
-    let page = 0, more = true;
-    while (more) {
-      const { data: batch, error } = await sortedExportQuery.range(page * 1000, page * 1000 + 999);
-      if (error) { showNotification("Erreur lors de l'export", "error"); return; }
-      if (batch && batch.length > 0) { allData.push(...batch); page++; }
-      else more = false;
-    }
-
-    let exportData = allData;
-    if (filterStatut) exportData = exportData.filter(cmd => getStatutMetier(cmd) === filterStatut);
-    if (filterSource) exportData = exportData.filter(cmd => (commandePaymentSources[cmd.id] || []).includes(filterSource));
-
-    const workbook  = new ExcelJS.Workbook();
-    const worksheet = workbook.addWorksheet('Registre Abattoir');
-    worksheet.columns = [
-      { header: 'Ticket',         key: 'ticket',   width: 12 },
-      { header: 'Client',         key: 'client',   width: 25 },
-      { header: 'Téléphone',      key: 'phone',    width: 15 },
-      { header: 'Email',          key: 'email',    width: 30 },
-      { header: 'Sacrifice',      key: 'sacrifice',width: 20 },
-      { header: 'Boucle',         key: 'boucle',   width: 15 },
-      { header: 'Date Retrait',   key: 'retrait',  width: 25 },
-      { header: 'Acompte',        key: 'acompte',  width: 12 },
-      { header: 'Payé Total',     key: 'paye',     width: 12 },
-      { header: 'Reste à payer',  key: 'reste',    width: 15 },
-      { header: 'Statut',         key: 'statut',   width: 20 },
-      { header: 'Source Paiement',key: 'source',   width: 20 },
-      { header: 'Note interne',   key: 'note',     width: 40 },
-      { header: 'Date Réservation',key: 'date_resa',width: 20 },
-      { header: 'Ref Stripe',     key: 'stripe',   width: 35 },
+  // ── Export : exactement les filtres affichés, sans limite de lignes ──────
+  const [exportEnCours, setExportEnCours] = useState(false);
+  const exportToExcel = () => agir(async () => {
+    const [{ default: ExcelJS }, lignes] = await Promise.all([import("exceljs"), toutCharger(requeteTriee)]);
+    const classeur = new ExcelJS.Workbook();
+    const feuille = classeur.addWorksheet("Registre", { views: [{ state: "frozen", ySplit: 1 }] });
+    const argent = { numFmt: '#,##0.00 "€"' };
+    feuille.columns = [
+      { header: "Ticket", key: "ticket", width: 10 },
+      { header: "Client", key: "client", width: 25 },
+      { header: "Téléphone", key: "phone", width: 15 },
+      { header: "Email", key: "email", width: 30 },
+      { header: "Sacrifice", key: "sacrifice", width: 22 },
+      { header: "Catégorie", key: "categorie", width: 11 },
+      { header: "Boucle", key: "boucle", width: 15 },
+      { header: "Créneau", key: "retrait", width: 22 },
+      { header: "Prix", key: "prix", width: 12, style: argent },
+      { header: "Payé", key: "paye", width: 12, style: argent },
+      { header: "Reste à payer", key: "reste", width: 14, style: argent },
+      { header: "Statut", key: "statut", width: 14 },
+      { header: "Moyens de paiement", key: "source", width: 24 },
+      { header: "Note interne", key: "note", width: 40 },
+      { header: "Réservé le", key: "date_resa", width: 20 },
+      { header: "Réf. Stripe", key: "stripe", width: 35 },
     ];
-    worksheet.getRow(1).font = { bold: true };
-    worksheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
-
-    exportData.forEach(c => {
-      const dejaPaye = (Number(c.montant_paye_cents) || 0) / 100;
-      const total    = (Number(c.montant_total_cents) || 0) / 100;
-      const reste    = Math.max(0, total - dejaPaye);
-      const sources  = commandePaymentSources[c.id] || [];
-      let statutFr = "En Attente", rowColorArgb = null;
-      if (c.statut === 'annule')                      { statutFr = 'Annulé';          rowColorArgb = 'FFFEE2E2'; }
-      else if (c.statut === 'bouclee')                { statutFr = 'Bouclée';         rowColorArgb = 'FFDBEAFE'; }
-      else if (reste <= 0.05 && dejaPaye > 0)         { statutFr = 'Totalement Payé'; rowColorArgb = 'FFD1FAE5'; }
-      else if (dejaPaye > 0)                          { statutFr = 'Réservé';         rowColorArgb = 'FFFFEDD5'; }
-      const row = worksheet.addRow({
-        ticket:    c.ticket_num,
-        client:    `${c.contact_last_name} ${c.contact_first_name}`,
-        phone:     c.contact_phone,
-        email:     c.contact_email,
-        sacrifice: c.sacrifice_name,
-        boucle:    c.numero_boucle || c.ticket_num,
-        retrait:   c.creneaux_horaires ? `${getJourLabel(c.creneaux_horaires.date)} à ${c.creneaux_horaires.heure_debut.slice(0, 5)}` : "-",
-        acompte:   `${(c.acompte_cents / 100).toFixed(2)} €`,
-        paye:      `${dejaPaye.toFixed(2)} €`,
-        reste:     `${reste.toFixed(2)} €`,
-        statut:    statutFr,
-        source:    sources.join(', ') || '-',
-        note:      c.note_interne || '',
-        date_resa: new Date(c.created_at).toLocaleString('fr-FR'),
-        stripe:    c.stripe_ref || "",
+    feuille.getRow(1).font = { bold: true };
+    feuille.autoFilter = "A1:P1";
+    for (const c of lignes) {
+      const statut = statutMetier(c);
+      const reste = statut === "annule" ? 0 : Math.max(0, c.montant_total_cents - c.montant_paye_cents);
+      const ligne = feuille.addRow({
+        ticket: c.ticket_num, client: `${c.contact_last_name ?? ""} ${c.contact_first_name ?? ""}`.trim(), phone: c.contact_phone,
+        email: c.contact_email, sacrifice: c.sacrifice_name, categorie: c.categorie, boucle: c.numero_boucle,
+        retrait: nomDuCreneau(joursConfig, c.creneaux_horaires), prix: c.montant_total_cents / 100, paye: c.montant_paye_cents / 100,
+        reste: reste / 100, statut: LIBELLES_STATUT[statut], source: c.sources_paiement.map(getMoyenLabel).join(", "), note: c.note_interne,
+        date_resa: new Date(c.reserve_le ?? c.created_at).toLocaleString("fr-FR"), stripe: c.stripe_ref,
       });
-      if (rowColorArgb) {
-        row.eachCell({ includeEmpty: true }, cell => {
-          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: rowColorArgb } };
-        });
-      }
-    });
-
-    const buffer = await workbook.xlsx.writeBuffer();
-    saveAs(new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), "Registre_Abattoir.xlsx");
-    logAction('EXPORT', 'COMMANDE', { action: `Export Excel du registre (${exportData.length} lignes)` });
-  };
+      const couleur = COULEURS_EXPORT[statut];
+      if (couleur) ligne.eachCell({ includeEmpty: true }, (cellule) => { cellule.fill = { type: "pattern", pattern: "solid", fgColor: { argb: couleur } }; });
+    }
+    telecharger("Registre_Abattoir.xlsx", new Blob([await classeur.xlsx.writeBuffer()], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+    logAction("EXPORT", "COMMANDE", { action: `Export Excel du registre (${lignes.length} lignes)` });
+    showNotification(`${lignes.length} dossiers exportés.`, "success");
+  }, setExportEnCours);
 
   // ── Rendus ─────────────────────────────────────────────────────────────────
   const renderStatut = (cmd) => {
-    if (cmd.statut === 'annule')  return <span className="inline-flex items-center gap-1 text-xs font-bold text-red-700 bg-red-100 px-2.5 py-1 rounded-lg border border-red-200"><FiAlertCircle /> Annulé</span>;
-    if (cmd.statut === 'bouclee') return <span className="inline-flex items-center gap-1 text-xs font-bold text-white bg-emerald-600 px-2.5 py-1 rounded-lg shadow-sm"><FiTag /> Bouclée</span>;
-    const dejaPaye = (Number(cmd.montant_paye_cents) || 0) / 100;
-    const total    = (Number(cmd.montant_total_cents) || 0) / 100;
-    const reste    = Math.max(0, total - dejaPaye);
-    if (reste <= 0.05 && dejaPaye > 0) return <span className="inline-flex items-center gap-1 text-xs font-bold text-blue-700 bg-blue-100 px-2.5 py-1 rounded-lg border border-blue-200"><FiCheckCircle /> Payé</span>;
-    if (dejaPaye > 0)                  return <span className="inline-flex items-center gap-1 text-xs font-bold text-orange-700 bg-orange-100 px-2.5 py-1 rounded-lg border border-orange-200"><FiCreditCard /> Réservé</span>;
-    return <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-700 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200"><FiClock /> Attente</span>;
+    switch (statutMetier(cmd)) {
+      case "annule":  return <span className="inline-flex items-center gap-1 text-xs font-bold text-red-700 bg-red-100 px-2.5 py-1 rounded-lg border border-red-200"><FiAlertCircle /> Annulé</span>;
+      case "bouclee": return <span className="inline-flex items-center gap-1 text-xs font-bold text-white bg-emerald-600 px-2.5 py-1 rounded-lg shadow-sm"><FiTag /> Bouclée</span>;
+      case "paye":    return <span className="inline-flex items-center gap-1 text-xs font-bold text-blue-700 bg-blue-100 px-2.5 py-1 rounded-lg border border-blue-200"><FiCheckCircle /> Payé</span>;
+      case "reserve": return <span className="inline-flex items-center gap-1 text-xs font-bold text-orange-700 bg-orange-100 px-2.5 py-1 rounded-lg border border-orange-200"><FiCreditCard /> Réservé</span>;
+      default:        return <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-700 bg-slate-100 px-2.5 py-1 rounded-lg border border-slate-200"><FiClock /> Attente</span>;
+    }
   };
 
-  const renderSourcesBadges = (cmdId) => {
-    const sources = commandePaymentSources[cmdId] || [];
+  const renderSourcesBadges = ({ sources_paiement: sources }) => {
     if (sources.length === 0) return <span className="text-slate-300 text-xs">—</span>;
     return (
       <div className="flex flex-wrap gap-1">
@@ -894,55 +503,25 @@ export default function Tableau({ changeTab, userRole }) {
     }
   };
 
-  const getMoyenLabel = (moyen) => {
-    switch (moyen) {
-      case 'especes':         return 'Espèces';
-      case 'cb':              return 'CB';
-      case 'stripe_web':      return 'Stripe Web';
-      case 'stripe_guichet':  return 'Stripe Guichet';
-      default:                return moyen || 'Inconnu';
-    }
-  };
-
-  const getRowClassName = (cmd, dejaPaye, reste) => {
+  const getRowClassName = (cmd) => {
     const base = "transition-all cursor-pointer group ";
+    const statut = statutMetier(cmd);
     if (switchMode && switchStep === 0) {
-      if (cmd.statut === 'bouclee') return base + "opacity-40 cursor-not-allowed bg-slate-50 dark:bg-slate-800";
-      return base + "ring-2 ring-inset ring-orange-400 hover:ring-orange-500 hover:bg-orange-50 dark:hover:bg-orange-900/20";
+      return base + (["bouclee", "annule"].includes(statut) ? "opacity-40 cursor-not-allowed bg-slate-50 dark:bg-slate-800"
+        : "ring-2 ring-inset ring-orange-400 hover:bg-orange-50 dark:hover:bg-orange-900/20");
     }
-    if (cmd.statut === 'annule')       return base + "bg-red-50 hover:bg-red-100 dark:bg-red-900/20 dark:hover:bg-red-900/40";
-    if (cmd.statut === 'bouclee')      return base + "bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/20 dark:hover:bg-blue-900/40";
-    if (reste <= 0.05 && dejaPaye > 0) return base + "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40";
-    if (dejaPaye > 0)                  return base + "bg-orange-50 hover:bg-orange-100 dark:bg-orange-900/20 dark:hover:bg-orange-900/40";
-    return base + "hover:bg-slate-50 dark:hover:bg-slate-700/30";
+    const couleurs = {
+      annule: "bg-red-50 hover:bg-red-100 dark:bg-red-900/20 dark:hover:bg-red-900/40",
+      bouclee: "bg-blue-50 hover:bg-blue-100 dark:bg-blue-900/20 dark:hover:bg-blue-900/40",
+      paye: "bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/20 dark:hover:bg-emerald-900/40",
+      reserve: "bg-orange-50 hover:bg-orange-100 dark:bg-orange-900/20 dark:hover:bg-orange-900/40",
+    };
+    return base + (couleurs[statut] ?? "hover:bg-slate-50 dark:hover:bg-slate-700/30");
   };
 
   const hasActiveFilters = filterDate || filterCreneauId || filterStatut || debouncedSearch || filterSource || filterCategorie;
   const resetFilters = () => {
-    setFilterDate(""); setFilterCreneauId(""); setFilterStatut(""); setSearchTerm(""); setFilterSource(""); setFilterCategorie(""); setLimit(50);
-  };
-
-  const SortButton = ({ field, label }) => {
-    const isActive = sortField === field;
-    return (
-      <button
-        onClick={() => handleSortToggle(field)}
-        className={`flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all border ${
-          isActive
-            ? 'bg-teal-600 text-white border-teal-600 shadow-md shadow-teal-500/20'
-            : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-600 hover:bg-slate-200 dark:hover:bg-slate-600'
-        }`}
-      >
-        {label}
-        {isActive ? (
-          sortDir === 'asc'
-            ? <FiArrowUp className="text-sm" />
-            : <FiArrowDown className="text-sm" />
-        ) : (
-          <FiArrowDown className="text-sm opacity-30" />
-        )}
-      </button>
-    );
+    setDebouncedSearch(""); setFilterDate(""); setFilterCreneauId(""); setFilterStatut(""); setSearchTerm(""); setFilterSource(""); setFilterCategorie(""); setLimit(50);
   };
 
   // Détection s'il y a déjà une note sur la commande (pour afficher un indicateur dans la liste)
@@ -958,18 +537,17 @@ export default function Tableau({ changeTab, userRole }) {
             <div className="p-3 bg-teal-500 rounded-2xl text-white shadow-lg shadow-teal-500/30"><FiList className="text-2xl" /></div>
             Registre des Commandes
           </h2>
-          {/* PETITE MODIF ICI POUR REFLÉTER LE CHANGEMENT DE RÈGLE */}
           <p className="text-slate-500 text-sm mt-2 ml-1 font-medium">Toutes les réservations, y compris celles en attente d'encaissement, sont affichées.</p>
         </div>
         <div className="flex items-center gap-3 shrink-0">
-          {(userRole === 'admin_global' || userRole === 'admin_site') && (
+          {estAdmin && (
             <button onClick={handleStartSwitch} className="flex items-center justify-center gap-2 bg-orange-500 hover:bg-orange-600 text-white px-5 py-3 rounded-2xl transition-colors font-bold shadow-lg shadow-orange-500/20">
-              <FiRepeat /> Switch de place
+              <FiRepeat /> Changer de place
             </button>
           )}
           {userRole !== 'vendeur' && (
-            <button onClick={exportToExcel} className="flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-6 py-3 rounded-2xl transition-colors font-bold shadow-lg shadow-slate-900/20">
-              <FiDownload /> Excel
+            <button onClick={exportToExcel} disabled={exportEnCours} className="flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-6 py-3 rounded-2xl transition-colors font-bold shadow-lg shadow-slate-900/20">
+              <FiDownload /> {exportEnCours ? "Export…" : "Excel"}
             </button>
           )}
         </div>
@@ -983,7 +561,7 @@ export default function Tableau({ changeTab, userRole }) {
               <FiRepeat size={18} />
             </div>
             <div>
-              <p className="font-black text-orange-700 dark:text-orange-400 text-sm">Mode Switch de place actif</p>
+              <p className="font-black text-orange-700 dark:text-orange-400 text-sm">Changement de place</p>
               <p className="text-xs text-orange-600 dark:text-orange-500 mt-0.5">
                 {switchStep === 0 && "Cliquez sur le ticket source à déplacer (les tickets bouclés sont bloqués)"}
               </p>
@@ -1007,7 +585,7 @@ export default function Tableau({ changeTab, userRole }) {
             <select value={filterDate} onChange={e => { setFilterDate(e.target.value); setFilterCreneauId(""); setLimit(50); }} className="appearance-none pl-3 pr-8 py-2.5 text-sm font-semibold bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl border-2 border-transparent focus:border-teal-500 outline-none cursor-pointer transition-all">
               <option value="">📅 Tous les jours</option>
               {uniqueDates.map(date => (
-                <option key={date} value={date}>{getJourLabel(date)} — {new Date(date).toLocaleDateString('fr-FR')}</option>
+                <option key={date} value={date}>{getJourLabel(date)} — {dateLocale(date).toLocaleDateString("fr-FR")}</option>
               ))}
             </select>
             <FiChevronDown className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-sm" />
@@ -1018,7 +596,7 @@ export default function Tableau({ changeTab, userRole }) {
               <option value="">🕐 Tous les créneaux</option>
               {creneauxConfig.filter(c => !filterDate || c.date === filterDate).map(c => (
                 <option key={c.id} value={c.id}>
-                  {c.heure_debut.slice(0, 5)}{filterDate ? '' : ` (${getJourLabel(c.date)})`}
+                  {heure(c.heure_debut)}{filterDate ? '' : ` (${getJourLabel(c.date)})`}
                 </option>
               ))}
             </select>
@@ -1073,12 +651,10 @@ export default function Tableau({ changeTab, userRole }) {
             <div>
               <p className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-2">
                 <FiCreditCard className="text-teal-500" /> Source de paiement
-                {loadingPaymentSources && <FiLoader className="animate-spin text-slate-400 text-sm" />}
               </p>
               <div className="flex flex-wrap gap-2">
                 {PAYMENT_SOURCES.map(src => {
                   const Icon = src.icon;
-                  const count = src.value ? countsBySource[src.value] : filteredCommandes.length;
                   const isActive = filterSource === src.value;
                   return (
                     <button
@@ -1092,13 +668,6 @@ export default function Tableau({ changeTab, userRole }) {
                     >
                       {Icon && <Icon className="text-base" />}
                       <span>{src.label}</span>
-                      {src.value && (
-                        <span className={`text-[10px] font-black px-1.5 py-0.5 rounded-md ${
-                          isActive ? 'bg-current/10 text-current' : 'bg-slate-100 dark:bg-slate-700 text-slate-500'
-                        }`}>
-                          {count}
-                        </span>
-                      )}
                     </button>
                   );
                 })}
@@ -1111,7 +680,7 @@ export default function Tableau({ changeTab, userRole }) {
               </p>
               <div className="flex flex-wrap gap-2 items-center">
                 {SORT_OPTIONS.map(opt => (
-                  <SortButton key={opt.value} field={opt.value} label={opt.label} />
+                  <BoutonTri key={opt.value} champ={opt.value} libelle={opt.label} sortField={sortField} sortDir={sortDir} onTri={handleSortToggle} />
                 ))}
                 <div className="ml-2 h-6 w-px bg-slate-200 dark:bg-slate-700"></div>
                 <button
@@ -1140,21 +709,21 @@ export default function Tableau({ changeTab, userRole }) {
             <button key={key} onClick={() => setFilterStatut(filterStatut === key ? "" : key)}
               className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold border transition-all ${bg} ${text} ${border} ${filterStatut === key ? 'ring-2 ring-offset-1 ring-current' : 'opacity-70 hover:opacity-100'}`}
             >
-              <span>{countsByStatut[key]}</span>
+              <span>{compteurs.statuts[key] ?? "…"}</span>
               <span>{label}</span>
             </button>
           ))}
           {/* ── Filtre catégorie ── */}
           <div className="flex items-center gap-1.5 ml-2 border-l border-slate-200 dark:border-slate-700 pl-3">
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider shrink-0">Cat.</span>
-            {['A', 'B', 'C'].map(cat => (
+            {tarifs.map(({ categorie: cat }) => (
               <button key={cat} onClick={() => setFilterCategorie(filterCategorie === cat ? "" : cat)}
                 className={`flex items-center gap-1 px-3 py-1 rounded-lg text-xs font-black border transition-all
                   ${filterCategorie === cat
                     ? 'bg-indigo-600 text-white border-indigo-600 ring-2 ring-indigo-300'
                     : 'bg-indigo-50 dark:bg-indigo-900/20 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800 opacity-70 hover:opacity-100'}`}
               >
-                <span>{countsByCategorie[cat]}</span>
+                <span>{compteurs.categories[cat] ?? "…"}</span>
                 <span>{cat}</span>
               </button>
             ))}
@@ -1162,8 +731,8 @@ export default function Tableau({ changeTab, userRole }) {
 
           <div className="flex items-center gap-2 ml-auto flex-wrap justify-end">
             <span className="text-xs text-slate-400 font-medium self-center">
-              {filteredCommandes.length} résultat{filteredCommandes.length !== 1 ? "s" : ""}
-              {hasMore && <span className="text-orange-500 font-bold ml-1">(+ à charger)</span>}
+              {total} dossier{total !== 1 ? "s" : ""}
+              {hasMore && <span className="text-orange-500 font-bold ml-1">({commandes.length} affichés)</span>}
             </span>
             <div className="h-4 w-px bg-slate-200 dark:bg-slate-600 self-center"></div>
             <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider self-center">Afficher</span>
@@ -1172,7 +741,7 @@ export default function Tableau({ changeTab, userRole }) {
                 key={n}
                 onClick={() => setLimit(n)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-black transition-all ${
-                  limit === n && limit < 900
+                  limit === n
                     ? 'bg-teal-600 text-white shadow-sm shadow-teal-500/30'
                     : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:text-teal-600 dark:hover:bg-teal-900/20'
                 }`}
@@ -1181,9 +750,9 @@ export default function Tableau({ changeTab, userRole }) {
               </button>
             ))}
             <button
-              onClick={() => setLimit(9999)}
+              onClick={() => setLimit(Infinity)}
               className={`px-2.5 py-1 rounded-lg text-xs font-black transition-all ${
-                limit >= 900
+                limit === Infinity
                   ? 'bg-teal-600 text-white shadow-sm shadow-teal-500/30'
                   : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-teal-50 hover:text-teal-600 dark:hover:bg-teal-900/20'
               }`}
@@ -1236,7 +805,7 @@ export default function Tableau({ changeTab, userRole }) {
             <tbody className="divide-y divide-slate-100 dark:divide-slate-700/50">
               {loading && commandes.length === 0 ? (
                 <tr><td colSpan="10" className="p-12 text-center text-slate-400 font-bold animate-pulse">Chargement en cours...</td></tr>
-              ) : filteredCommandes.length === 0 ? (
+              ) : commandes.length === 0 ? (
                 <tr>
                   <td colSpan="10" className="p-12 text-center">
                     <div className="flex flex-col items-center gap-3">
@@ -1251,12 +820,12 @@ export default function Tableau({ changeTab, userRole }) {
                   </td>
                 </tr>
               ) : (
-                filteredCommandes.map(cmd => {
+                commandes.map(cmd => {
                   const dejaPaye = (Number(cmd.montant_paye_cents) || 0) / 100;
                   const total    = (Number(cmd.montant_total_cents) || 0) / 100;
                   const reste    = Math.max(0, total - dejaPaye);
                   return (
-                    <tr key={cmd.id} onClick={() => switchMode && switchStep === 0 ? handleSelectSwitchSource(cmd) : handleRowClick(cmd)} className={getRowClassName(cmd, dejaPaye, reste)}>
+                    <tr key={cmd.id} onClick={() => switchMode && switchStep === 0 ? handleSelectSwitchSource(cmd) : ouvrirDossier(cmd.id)} className={getRowClassName(cmd)}>
                       <td className="p-5 font-black text-teal-600 dark:text-teal-400 text-base">
                         <div className="flex items-center gap-2">
                           #{cmd.ticket_num}
@@ -1277,10 +846,10 @@ export default function Tableau({ changeTab, userRole }) {
                       </td>
                       <td className="p-5 hidden md:table-cell">
                         <p className="font-bold text-slate-700 dark:text-slate-200">{cmd.creneaux_horaires ? getJourLabel(cmd.creneaux_horaires.date) : "-"}</p>
-                        <p className="text-xs text-slate-500 mt-0.5">{cmd.creneaux_horaires ? cmd.creneaux_horaires.heure_debut.slice(0, 5) : ""}</p>
+                        <p className="text-xs text-slate-500 mt-0.5">{cmd.creneaux_horaires ? heure(cmd.creneaux_horaires.heure_debut) : ""}</p>
                       </td>
                       <td className="p-5 hidden lg:table-cell">
-                        {renderSourcesBadges(cmd.id)}
+                        {renderSourcesBadges(cmd)}
                       </td>
                       <td className="p-5 text-center">
                         {cmd.categorie ? (
@@ -1295,13 +864,13 @@ export default function Tableau({ changeTab, userRole }) {
                         )}
                       </td>
                       <td className="p-5">
-                        {cmd.numero_boucle || cmd.statut === 'bouclee' ? (
+                        {cmd.numero_boucle ? (
                           <span className="bg-emerald-100 text-emerald-800 px-3 py-1.5 rounded-lg text-xs font-black border border-emerald-200 shadow-sm inline-block">
-                            {cmd.numero_boucle || cmd.ticket_num}
+                            {cmd.numero_boucle}
                           </span>
                         ) : (
                           <span className="bg-slate-100 dark:bg-slate-800/50 text-slate-400 dark:text-slate-500 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 border-dashed inline-block">
-                            {cmd.ticket_num}
+                            À poser
                           </span>
                         )}
                       </td>
@@ -1316,10 +885,10 @@ export default function Tableau({ changeTab, userRole }) {
                       <td className="p-5 text-center">{renderStatut(cmd)}</td>
                       <td className="p-5 hidden xl:table-cell">
                         <p className="text-xs text-slate-500 font-medium">
-                          {new Date(cmd.created_at).toLocaleDateString('fr-FR')}
+                          {new Date(cmd.reserve_le ?? cmd.created_at).toLocaleDateString('fr-FR')}
                         </p>
                         <p className="text-[10px] text-slate-400 mt-0.5">
-                          {new Date(cmd.created_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                          {new Date(cmd.reserve_le ?? cmd.created_at).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
                         </p>
                       </td>
                     </tr>
@@ -1350,10 +919,10 @@ export default function Tableau({ changeTab, userRole }) {
                   {renderStatut(selectedOrder)}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-slate-400 text-sm font-medium">Créé le {new Date(selectedOrder.created_at).toLocaleString('fr-FR')}</p>
-                  {(commandePaymentSources[selectedOrder.id] || []).length > 0 && (
+                  <p className="text-slate-400 text-sm font-medium">Réservé le {new Date(selectedOrder.reserve_le ?? selectedOrder.created_at).toLocaleString('fr-FR')}</p>
+                  {(selectedOrder.sources_paiement).length > 0 && (
                     <div className="flex flex-wrap gap-1">
-                      {(commandePaymentSources[selectedOrder.id] || []).map(src => {
+                      {(selectedOrder.sources_paiement).map(src => {
                         const conf = PAYMENT_SOURCES.find(p => p.value === src);
                         if (!conf || !conf.value) return null;
                         const Icon = conf.icon;
@@ -1382,7 +951,7 @@ export default function Tableau({ changeTab, userRole }) {
                     </button>
                   </>
                 )}
-                {(userRole === 'admin_global' || userRole === 'admin_site') && !isEditing && selectedOrder.statut === 'bouclee' && (
+                {estAdmin && !isEditing && selectedOrder.statut === 'bouclee' && (
                   <button
                     onClick={handleAnnulerBouclage}
                     disabled={isUnbouclaging}
@@ -1393,13 +962,13 @@ export default function Tableau({ changeTab, userRole }) {
                     <span className="hidden sm:inline">Annuler bouclage</span>
                   </button>
                 )}
-                {userRole === 'admin_global' && !isEditing && (
-                  <button onClick={handleDeleteOrder} disabled={isDeleting} className="bg-red-500 hover:bg-red-600 text-white px-4 py-2.5 rounded-xl font-bold shadow-lg shadow-red-500/30 transition-all flex items-center gap-2">
+                {estAdmin && !isEditing && !["annule", "bouclee"].includes(statutMetier(selectedOrder)) && (
+                  <button onClick={() => setAnnulation({ motif: "", stock: true })} disabled={isDeleting} className="bg-red-500 hover:bg-red-600 text-white px-4 py-2.5 rounded-xl font-bold shadow-lg shadow-red-500/30 transition-all flex items-center gap-2">
                     {isDeleting ? <FiLoader className="animate-spin text-lg" /> : <FiTrash2 className="text-lg" />}
-                    <span className="hidden sm:inline">Supprimer</span>
+                    <span className="hidden sm:inline">Annuler la réservation</span>
                   </button>
                 )}
-                {!isEditing && (
+                {!isEditing && statutMetier(selectedOrder) !== "annule" && (
                   <button onClick={handlePrendreEnCharge} className="bg-indigo-500 hover:bg-indigo-600 text-white px-5 py-2.5 rounded-xl font-bold shadow-lg shadow-indigo-500/30 transition-all flex items-center gap-2 hover:scale-105">
                     Aller en caisse <FiArrowRight />
                   </button>
@@ -1410,6 +979,27 @@ export default function Tableau({ changeTab, userRole }) {
 
             {/* Corps */}
             <div className="flex-1 overflow-y-auto p-6 md:p-8 bg-slate-50 dark:bg-slate-900/50">
+
+              {annulation && (
+                <form onSubmit={handleAnnulerDossier} className="mb-6 p-5 rounded-2xl border-2 border-red-200 bg-red-50 dark:bg-red-900/10 dark:border-red-800 space-y-3">
+                  <h4 className="font-black text-red-700 dark:text-red-300">Annuler cette réservation</h4>
+                  {computedFinances.netEncaisseCents > 0 && (
+                    <p className="text-sm text-red-700 dark:text-red-300">
+                      Ce client a payé {computedFinances.netEncaisse.toFixed(2)} €. L'annulation ne le rembourse pas : annulez l'encaissement au guichet, ou remboursez depuis Stripe pour un paiement en ligne.
+                    </p>
+                  )}
+                  <label className="block text-sm font-bold text-slate-700 dark:text-slate-200">Motif
+                    <input autoFocus required type="text" value={annulation.motif} onChange={(e) => setAnnulation({ ...annulation, motif: e.target.value })} className="mt-1 w-full p-3 rounded-xl border-2 border-red-200 bg-white dark:bg-slate-900 dark:text-white" />
+                  </label>
+                  <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200">
+                    <input type="checkbox" checked={annulation.stock} onChange={(e) => setAnnulation({ ...annulation, stock: e.target.checked })} /> Remettre le numéro {selectedOrder.ticket_num} en vente
+                  </label>
+                  <div className="flex gap-3">
+                    <button type="button" onClick={() => setAnnulation(null)} className="px-5 py-2.5 rounded-xl font-bold bg-white border border-slate-200 text-slate-600">Retour</button>
+                    <button type="submit" disabled={isDeleting || !annulation.motif.trim()} className="px-5 py-2.5 rounded-xl font-bold bg-red-600 text-white disabled:opacity-50">Confirmer l'annulation</button>
+                  </div>
+                </form>
+              )}
 
               {/* ═════════════ NOTE INTERNE (rapide, indépendante du mode édition) ═════════════ */}
               {!isEditing && (
@@ -1490,17 +1080,17 @@ export default function Tableau({ changeTab, userRole }) {
                       <div>
                         <label className="text-xs text-slate-500 mb-1 block">Nom & Prénom</label>
                         <div className="flex gap-2">
-                          <input type="text" value={editFormData.contact_last_name} onChange={e => setEditFormData({ ...editFormData, contact_last_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" placeholder="Nom" />
-                          <input type="text" value={editFormData.contact_first_name} onChange={e => setEditFormData({ ...editFormData, contact_first_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" placeholder="Prénom" />
+                          <input type="text" value={editFormData.contact_last_name ?? ""} onChange={e => setEditFormData({ ...editFormData, contact_last_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" placeholder="Nom" />
+                          <input type="text" value={editFormData.contact_first_name ?? ""} onChange={e => setEditFormData({ ...editFormData, contact_first_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" placeholder="Prénom" />
                         </div>
                       </div>
                       <div>
                         <label className="text-xs text-slate-500 mb-1 block">Téléphone</label>
-                        <input type="text" value={editFormData.contact_phone} onChange={e => setEditFormData({ ...editFormData, contact_phone: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
+                        <input type="text" value={editFormData.contact_phone ?? ""} onChange={e => setEditFormData({ ...editFormData, contact_phone: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
                       </div>
                       <div>
                         <label className="text-xs text-slate-500 mb-1 block">Email</label>
-                        <input type="email" value={editFormData.contact_email} onChange={e => setEditFormData({ ...editFormData, contact_email: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
+                        <input type="email" value={editFormData.contact_email ?? ""} onChange={e => setEditFormData({ ...editFormData, contact_email: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
                       </div>
                     </div>
                   ) : (
@@ -1522,13 +1112,13 @@ export default function Tableau({ changeTab, userRole }) {
                           <FiMessageSquare className="text-sm" /> SMS Libre
                         </button>
                       )}
-                      {selectedOrder.contact_phone && selectedOrder.statut !== 'en_attente' && selectedOrder.statut !== 'annule' && (
+                      {selectedOrder.contact_phone && !["attente", "annule"].includes(statutMetier(selectedOrder)) && (
                         <button onClick={() => envoyerConfirmationSms(selectedOrder)} disabled={sendingCustomSms} className="w-full py-2 mt-1 bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors">
                           {sendingCustomSms ? <FiLoader className="animate-spin text-sm" /> : <FiMessageSquare className="text-sm" />}
                           {sendingCustomSms ? "Envoi en cours..." : "SMS de Confirmation"}
                         </button>
                       )}
-                      {selectedOrder.contact_email && selectedOrder.statut !== 'en_attente' && selectedOrder.statut !== 'annule' && (
+                      {selectedOrder.contact_email && !["attente", "annule"].includes(statutMetier(selectedOrder)) && (
                         <button onClick={() => renvoyerBillet(selectedOrder)} disabled={sendingMail} className="w-full py-2 mt-1 bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors">
                           {sendingMail ? <FiLoader className="animate-spin text-sm" /> : <FiSend className="text-sm" />}
                           {sendingMail ? "Envoi en cours..." : "Renvoyer le Billet"}
@@ -1545,15 +1135,15 @@ export default function Tableau({ changeTab, userRole }) {
                     <div className="space-y-3">
                       <div>
                         <label className="text-xs text-slate-500 mb-1 block">Nom pour le sacrifice</label>
-                        <input type="text" value={editFormData.sacrifice_name} onChange={e => setEditFormData({ ...editFormData, sacrifice_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
+                        <input type="text" value={editFormData.sacrifice_name ?? ""} onChange={e => setEditFormData({ ...editFormData, sacrifice_name: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
                       </div>
                       <p className="text-sm text-slate-500">Boucle : <strong className="text-emerald-600 font-black">{selectedOrder.numero_boucle || "En attente"}</strong></p>
                       <div>
-                        <label className="text-xs text-slate-500 mb-1 block">Créneau de retrait</label>
-                        <select value={editFormData.creneau_id || ""} onChange={e => setEditFormData({ ...editFormData, creneau_id: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500">
-                          <option value="">-- Sans créneau --</option>
+                        <label className="text-xs text-slate-500 mb-1 block">Créneau de retrait (attribue un autre numéro de ticket)</label>
+                        <select disabled={!estAdmin || ["bouclee", "annule"].includes(statutMetier(selectedOrder))} value={editFormData.creneau_id || ""} onChange={e => setEditFormData({ ...editFormData, creneau_id: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500">
+                          {!selectedOrder.creneau_id && <option value="">Sans créneau</option>}
                           {creneauxConfig.map(c => (
-                            <option key={c.id} value={c.id}>{getJourLabel(c.date)} à {c.heure_debut.slice(0, 5)}</option>
+                            <option key={c.id} value={c.id}>{getJourLabel(c.date)} à {heure(c.heure_debut)}</option>
                           ))}
                         </select>
                       </div>
@@ -1579,7 +1169,7 @@ export default function Tableau({ changeTab, userRole }) {
                         <p className="text-xs font-bold text-slate-400 flex items-center gap-1 mb-1"><FiCalendar /> Créneau</p>
                         {selectedOrder.creneaux_horaires ? (
                           <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                            {getJourLabel(selectedOrder.creneaux_horaires.date)} <span className="text-slate-400 mx-1">à</span> {selectedOrder.creneaux_horaires.heure_debut.slice(0, 5)}
+                            {getJourLabel(selectedOrder.creneaux_horaires.date)} <span className="text-slate-400 mx-1">à</span> {heure(selectedOrder.creneaux_horaires.heure_debut)}
                           </p>
                         ) : <p className="text-sm text-slate-400">Non défini</p>}
                       </div>
@@ -1591,13 +1181,16 @@ export default function Tableau({ changeTab, userRole }) {
                 <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 space-y-4">
                   <h4 className="font-bold text-slate-400 uppercase text-xs tracking-wider flex items-center gap-2">
                     <FiDollarSign /> État Financier
-                    <span className="ml-auto text-[9px] font-bold bg-teal-100 text-teal-700 px-1.5 py-0.5 rounded">comptabilite</span>
                   </h4>
 
                   {isEditing ? (
                     <div>
                       <label className="text-xs text-slate-500 mb-1 block">Prix de vente total (€)</label>
-                      <input type="number" step="0.01" value={editFormData.montant_total_euros} onChange={e => setEditFormData({ ...editFormData, montant_total_euros: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
+                      <select aria-label="Catégorie" value={editFormData.categorie ?? ""} onChange={(e) => { const tarif = tarifs.find((t) => t.categorie === e.target.value); setEditFormData({ ...editFormData, categorie: tarif.categorie, montant_total_euros: montant(tarif.prix_cents) }); }} className="mb-2 w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white">
+                        {!editFormData.categorie && <option value="">Choisir une catégorie</option>}
+                        {tarifs.map((t) => <option key={t.categorie} value={t.categorie}>Catégorie {t.categorie} ({montant(t.prix_cents)} €)</option>)}
+                      </select>
+                      <input disabled={!estAdmin} type="text" inputMode="decimal" value={editFormData.montant_total_euros} onChange={e => setEditFormData({ ...editFormData, montant_total_euros: e.target.value })} className="w-full p-2.5 text-sm border-2 rounded-xl dark:bg-slate-900 dark:border-slate-700 dark:text-white outline-none focus:border-amber-500" />
                       <p className="text-[10px] text-amber-600 mt-1.5 font-medium leading-tight">Attention : changer ce prix recalculera le "Reste à payer".</p>
                     </div>
                   ) : loadingHistory ? (
@@ -1672,7 +1265,6 @@ export default function Tableau({ changeTab, userRole }) {
                   <div className="bg-slate-50 dark:bg-slate-900/50 p-4 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center">
                     <h4 className="font-bold text-slate-800 dark:text-white flex items-center gap-2">
                       <FiClock className="text-indigo-500" /> Historique des transactions
-                      <span className="text-xs text-slate-400 font-medium ml-1">(table <code className="font-mono">comptabilite</code>)</span>
                     </h4>
                     {orderHistory.length > 0 && (
                       <span className="text-xs bg-indigo-100 text-indigo-700 px-2 py-1 rounded-lg font-bold">
@@ -1737,7 +1329,7 @@ export default function Tableau({ changeTab, userRole }) {
               <div className="bg-slate-50 dark:bg-slate-900 rounded-2xl p-4 space-y-2 border border-slate-200 dark:border-slate-700">
                 <div className="flex items-center justify-between">
                   <span className="text-2xl font-black text-orange-600">#{switchSource.ticket_num}</span>
-                  <span className="px-3 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 rounded-full text-xs font-black">{switchSource.statut}</span>
+                  <span className="px-3 py-1 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-400 rounded-full text-xs font-black">{LIBELLES_STATUT[statutMetier(switchSource)]}</span>
                 </div>
                 <p className="font-bold text-slate-800 dark:text-white">{switchSource.contact_first_name} {switchSource.contact_last_name}</p>
                 <p className="text-sm text-slate-500">{switchSource.contact_phone}</p>
@@ -1781,7 +1373,6 @@ export default function Tableau({ changeTab, userRole }) {
                     type="number"
                     value={switchDestNum}
                     onChange={e => setSwitchDestNum(e.target.value)}
-                    onWheel={e => e.target.blur()}
                     onKeyDown={e => e.key === 'Enter' && handleLookupSwitchDest()}
                     placeholder="Ex: 75"
                     className="flex-1 p-3 rounded-xl border-2 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 outline-none focus:border-orange-500 dark:text-white font-bold text-lg"
@@ -1806,7 +1397,7 @@ export default function Tableau({ changeTab, userRole }) {
           <div className="bg-white dark:bg-slate-800 w-full max-w-2xl max-h-[92vh] rounded-3xl shadow-2xl flex flex-col overflow-hidden">
             <div className="p-5 bg-orange-50 dark:bg-orange-900/20 border-b border-orange-200 dark:border-orange-800 flex justify-between items-center shrink-0">
               <h3 className="font-black text-orange-700 dark:text-orange-400 flex items-center gap-2">
-                <FiRepeat /> Étape 3 / 3 — Confirmation du switch
+                <FiRepeat /> Étape 3 / 3 — Confirmation
               </h3>
               <button onClick={handleCancelSwitch} className="p-2 bg-white dark:bg-slate-700 rounded-full hover:rotate-90 transition-all"><FiX /></button>
             </div>
@@ -1819,11 +1410,11 @@ export default function Tableau({ changeTab, userRole }) {
                   {switchSource.contact_first_name} {switchSource.contact_last_name} sera déplacé(e) de
                 </p>
                 <p className="text-base font-black text-red-600 mt-1">
-                  Ticket #{switchSource.ticket_num} — {switchSource.creneaux_horaires ? `${getJourLabel(switchSource.creneaux_horaires.date)} à ${switchSource.creneaux_horaires.heure_debut.slice(0,5)}` : 'Créneau inconnu'}
+                  Ticket #{switchSource.ticket_num} — {switchSource.creneaux_horaires ? `${getJourLabel(switchSource.creneaux_horaires.date)} à ${heure(switchSource.creneaux_horaires.heure_debut)}` : 'Créneau inconnu'}
                 </p>
                 <p className="text-orange-500 font-black my-1">↓</p>
                 <p className="text-base font-black text-emerald-600">
-                  Ticket #{switchDest.ticket_num} — {switchDest.creneaux_horaires ? `${getJourLabel(switchDest.creneaux_horaires.date)} à ${switchDest.creneaux_horaires.heure_debut.slice(0,5)}` : 'Créneau inconnu'}
+                  Ticket #{switchDest.ticket_num} — {switchDest.creneaux_horaires ? `${getJourLabel(switchDest.creneaux_horaires.date)} à ${heure(switchDest.creneaux_horaires.heure_debut)}` : 'Créneau inconnu'}
                 </p>
               </div>
 
@@ -1837,7 +1428,7 @@ export default function Tableau({ changeTab, userRole }) {
                   <p className="text-2xl font-black text-red-600">#{switchSource.ticket_num}</p>
                   <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mt-1 flex items-center gap-1">
                     <FiCalendar size={10} />
-                    {switchSource.creneaux_horaires ? `${getJourLabel(switchSource.creneaux_horaires.date)} à ${switchSource.creneaux_horaires.heure_debut.slice(0,5)}` : '—'}
+                    {switchSource.creneaux_horaires ? `${getJourLabel(switchSource.creneaux_horaires.date)} à ${heure(switchSource.creneaux_horaires.heure_debut)}` : '—'}
                   </p>
                   <p className="font-bold text-slate-800 dark:text-white text-sm mt-2">{switchSource.contact_first_name} {switchSource.contact_last_name}</p>
                   <p className="text-xs text-slate-500 mt-0.5">{switchSource.contact_phone}</p>
@@ -1853,7 +1444,7 @@ export default function Tableau({ changeTab, userRole }) {
                   <p className="text-2xl font-black text-emerald-600">#{switchDest.ticket_num}</p>
                   <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mt-1 flex items-center gap-1">
                     <FiCalendar size={10} />
-                    {switchDest.creneaux_horaires ? `${getJourLabel(switchDest.creneaux_horaires.date)} à ${switchDest.creneaux_horaires.heure_debut.slice(0,5)}` : '—'}
+                    {switchDest.creneaux_horaires ? `${getJourLabel(switchDest.creneaux_horaires.date)} à ${heure(switchDest.creneaux_horaires.heure_debut)}` : '—'}
                   </p>
                   <p className="text-xs text-slate-400 mt-2">Actuellement libre</p>
                   <p className="text-xs text-emerald-600 dark:text-emerald-400 font-bold mt-3 pt-2 border-t border-emerald-200 dark:border-emerald-800">
@@ -1884,7 +1475,7 @@ export default function Tableau({ changeTab, userRole }) {
               )}
 
               <p className="text-xs text-slate-400 dark:text-slate-500 text-center">
-                ⚠ Cette opération est irréversible. Une trace sera enregistrée dans les logs.
+                Le numéro de ticket change : le client devra recevoir un nouveau billet. L'opération est tracée.
               </p>
             </div>
 
